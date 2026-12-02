@@ -1737,3 +1737,169 @@ class VllmReportAndCompatTests(unittest.TestCase):
             self.assertIn("vLLM Memory Breakdown", txt)
             cmp = diffmod.diff(d, d)
             self.assertIn("processes", cmp)
+
+    def test_vllm_info_peak_activation_and_cudagraph_without_debug_log(self):
+        import tempfile
+        from pathlib import Path
+        from gputaskman.llm import parse_vllm_init_log
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "vllm_info.log"
+            log.write_text(
+                "(EngineCore pid=227) INFO 12-01 21:11:29 [core.py:153] Initializing a V1 LLM engine (v0.34.0)\n"
+                "(EngineCore pid=227) INFO 12-01 21:13:32 [model_runner.py:441] Model loading took 55.83 GiB memory and 122.99 seconds\n"
+                "(EngineCore pid=227) INFO 12-01 21:14:35 [gpu_worker.py:795] Available KV cache memory: 34.31 GiB\n"
+                "(EngineCore pid=227) INFO 12-01 21:14:35 [kv_cache_utils.py:1168] GPU KV cache size: 6,406,042 tokens, Maximum concurrency for 32,768 tokens per request: 195.50x\n"
+                "(EngineCore pid=227) INFO 12-01 21:15:41 [gpu_worker.py:1175] Free memory on device (112.06/121.69 GiB) on startup. "
+                "Actual usage is 59.18 GiB for consumed memory (weights + non-torch), 3.86 GiB for peak activation, and 0.61 GiB for CUDAGraph memory. "
+                "Current kv cache memory in use is 34.31 GiB.\n",
+                encoding="utf-8",
+            )
+            profile = parse_vllm_init_log(str(log), process_start=0.0)
+            self.assertIsNotNone(profile)
+            self.assertAlmostEqual(profile.weights_bytes / (1 << 30), 55.83, places=2)
+            self.assertAlmostEqual(profile.kv_allocated_bytes / (1 << 30), 34.31, places=2)
+            self.assertAlmostEqual(profile.activation_peak_bytes / (1 << 30), 3.86, places=2)
+            self.assertAlmostEqual(profile.cuda_graph_bytes / (1 << 30), 0.61, places=2)
+            self.assertEqual(profile.kv_cache_size_tokens, 6406042)
+
+    def test_docker_container_logs_parsing_and_caching(self):
+        import subprocess
+        from gputaskman import llm as llm_mod
+        from gputaskman.llm import parse_vllm_docker_logs
+
+        llm_mod._vllm_docker_log_cache.clear()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="cid12345 2026-12-01T12:11:10.000000Z\n", stderr="")
+            if cmd[:2] == ["docker", "logs"]:
+                payload = (
+                    b"(EngineCore pid=227) INFO 12-01 21:13:32 [model_runner.py:441] Model loading took 55.83 GiB memory and 120.0 seconds\n"
+                    b"(EngineCore pid=227) INFO 12-01 21:14:35 [gpu_worker.py:795] Available KV cache memory: 34.31 GiB\n"
+                    b"(EngineCore pid=227) INFO 12-01 21:15:41 [gpu_worker.py:1175] Actual usage is 59.18 GiB for consumed memory (weights + non-torch), 3.86 GiB for peak activation, and 0.61 GiB for CUDAGraph memory.\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr=b"")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="err")
+
+        with patch("gputaskman.llm.subprocess.run", side_effect=fake_run):
+            p1 = parse_vllm_docker_logs("cs3-weave", process_start=0.0)
+            p2 = parse_vllm_docker_logs("cs3-weave", process_start=0.0)
+
+        self.assertIsNotNone(p1)
+        self.assertEqual(p1.path, "docker://cs3-weave")
+        self.assertAlmostEqual(p1.weights_bytes / (1 << 30), 55.83, places=2)
+        self.assertAlmostEqual(p1.kv_allocated_bytes / (1 << 30), 34.31, places=2)
+        self.assertAlmostEqual(p1.activation_peak_bytes / (1 << 30), 3.86, places=2)
+        self.assertIs(p1, p2)
+        # Second call hit TTL cache without spawning docker again.
+        self.assertEqual(len(calls), 2)
+
+        # Verify Collector wires endpoint.docker_container into vllm_breakdown.
+        from gputaskman.config import AppConfig, VllmConfig, VllmEndpointConfig
+        with listener(metrics=METRICS) as (port, _), \
+                patch("gputaskman.llm.subprocess.run", side_effect=fake_run), \
+                patch("gputaskman.collector.BACKEND", "nvml"):
+            c = collector({}, {})
+            c.counters.sample.return_value = ({0: {}}, {0: AdapterGpu(dedicated=0, shared=0)})
+            c.config = AppConfig(vllm=VllmConfig(
+                auto_detect=False,
+                endpoints=[VllmEndpointConfig(
+                    url=f"http://127.0.0.1:{port}",
+                    name="glimmer-30b-weave",
+                    docker_container="cs3-weave",
+                    gpu_index=0,
+                )],
+            ))
+            snap = c.sample()
+        bd = snap.procs[0].llm.vllm_breakdown
+        self.assertIsNotNone(bd)
+        self.assertAlmostEqual(bd.weights_bytes / (1 << 30), 55.83, places=2)
+        self.assertAlmostEqual(bd.activation_peak_bytes / (1 << 30), 3.86, places=2)
+
+        # Missing docker binary must fail quietly with None.
+        llm_mod._vllm_docker_log_cache.clear()
+        with patch("gputaskman.llm.subprocess.run", side_effect=FileNotFoundError("docker")):
+            self.assertIsNone(parse_vllm_docker_logs("cs3-weave", process_start=0.0))
+
+    def test_gb10_unified_memory_rendering_charts_and_compact_inside(self):
+        from gputaskman.app import GpuTaskManager, _compact_inside, _unified_ram_total, render_vllm_breakdown
+        from gputaskman.collector import ProcRow, Snapshot
+        from gputaskman.host import HostSample
+        from gputaskman.llm import LlmView, Segment, VllmMemoryBreakdown
+        from gputaskman.nvml import NvDevice
+        from gputaskman.pdh import ProcGpu
+        from gputaskman.report import to_dict
+
+        ram_total = 130661007360  # 121.69 GiB (NVIDIA GB10)
+        proc_vram = 103509377024  # 96.40 GiB
+        host_sample = HostSample(
+            cpu_pct=1.4,
+            per_core=[1.0],
+            logical=20,
+            physical=20,
+            ram_total=ram_total,
+            ram_used=115559022592,
+            ram_available=15101984768,
+            swap_total=0,
+            swap_used=0,
+        )
+        bd = VllmMemoryBreakdown(
+            gpu_id="gpu:0",
+            endpoint_url="http://127.0.0.1:8000",
+            endpoint_name="glimmer-30b-weave",
+            match_source="config",
+            total_vram_used_bytes=proc_vram,
+            total_vram_capacity_bytes=None,
+        )
+        view = LlmView(
+            segments=[Segment("KV cache + compute + runtime", proc_vram, "unknown", False)],
+            vllm_breakdown=bd,
+        )
+        row = ProcRow(
+            pid=3799422,
+            name="VLLM::EngineCore",
+            gpu=ProcGpu(dedicated=proc_vram, attributed=True, available={"dedicated"}),
+            detail=ProcDetail(3799422, "VLLM::EngineCore"),
+            kind="LLM",
+            llm=view,
+        )
+        snap = Snapshot(
+            taken=1796183570.0,
+            adapter=None,
+            adapters=[],
+            nv=NvDevice(index=0, name="NVIDIA GB10", mem_total=None, mem_used=None, source="NVML"),
+            driver="580.178.04",
+            cuda="13.2",
+            vram_total=0,
+            vram_used=None,
+            shared_used=None,
+            procs=[row],
+            backend="nvml",
+        )
+
+        # Provenance invariant: JSON must keep vram_total/device.mem_total as None.
+        d = to_dict(snap)
+        self.assertIsNone(d["vram_total"])
+        self.assertIsNone(d["device"]["mem_total"])
+        self.assertEqual(_unified_ram_total(snap, host_sample), ram_total)
+
+        # Charts VRAM history uses unified RAM ratio when NVML mem_total is unsupported.
+        app = GpuTaskManager(interval=1.0, system=True)
+        app.host_sample = host_sample
+        app._record_sample(snap)
+        self.assertIsNotNone(app.hist_vram[-1])
+        self.assertAlmostEqual(app.hist_vram[-1], 100.0 * proc_vram / ram_total, places=1)
+
+        # Fallback bar without init log shows unified denominator & non-empty bar suffix.
+        lines = [t.plain for t in render_vllm_breakdown(bd, view, 90, unified_ram_total=ram_total)]
+        joined = "\n".join(lines)
+        self.assertIn("[NVML / OS unified RAM]", joined)
+        self.assertIn("96.40 GB / 121.69 GB (unified)", joined)
+
+        # Compact table inside text preserves model ID without truncation prefix.
+        self.assertEqual(_compact_inside("reported (config API): glimmer-30b-weave"), "config: glimmer-30b-weave")
+        self.assertEqual(_compact_inside("reported (API): org/model"), "API: org/model")
+        self.assertEqual(_compact_inside("desktop back buffers"), "desktop back buffers")

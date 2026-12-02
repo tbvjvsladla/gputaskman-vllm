@@ -254,7 +254,8 @@ class HostStream:
                 if sample is not None and (sample.procs or sample.adapters):
                     self._latest = sample
                     self.status = "ok"
-                    self._ready.set()
+                    if any(adapter.dedicated is not None for adapter in sample.adapters.values()):
+                        self._ready.set()
         except Exception:
             pass
         finally:

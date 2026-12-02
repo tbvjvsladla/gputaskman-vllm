@@ -32,9 +32,11 @@ vllm:
       # match_model: Qwen/Qwen2.5-0.5B-Instruct
       # timeout_s: 2.0
 
-    # Example 2: Authenticated Docker / remote vLLM endpoint (never commit raw secrets)
+    # Example 2: Authenticated Docker vLLM endpoint (reads startup logs via `docker logs` with caching)
     # - name: docker-vllm
-    #   url: http://127.0.0.1:8001
-    #   log_path: ./logs/vllm_docker.log
+    #   url: http://127.0.0.1:8000
+    #   docker_container: my-vllm-container
     #   api_key_env: VLLM_API_KEY
     #   gpu_index: 0
+    #   # Or point to a host-mounted log file instead of docker_container:
+    #   # log_path: ./logs/vllm_docker.log

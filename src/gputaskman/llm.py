@@ -14,10 +14,12 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import hashlib
+import io
 import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -37,6 +39,24 @@ _FLAGS = {
     "-ctv": "ctv", "--cache-type-v": "ctv", "--port": "port", "--log-file": "log_file",
 }
 _BOOL_FLAGS = {"--no-mmap": "no_mmap"}
+
+
+def sleep_idle_enabled(cmd: list[str]) -> bool:
+    """True when llama-server's own command line turns on --sleep-idle-seconds (0 or more; -1 disables it).
+
+    The last occurrence wins, as in llama.cpp's parser. LLAMA_ARG_SLEEP_IDLE_SECONDS and router presets
+    can't be seen from outside the process, so those configurations read as off.
+    """
+    value = None
+    for i, arg in enumerate(cmd):
+        if arg == "--sleep-idle-seconds" and i + 1 < len(cmd):
+            value = cmd[i + 1]
+        elif arg.startswith("--sleep-idle-seconds="):
+            value = arg.split("=", 1)[1]
+    try:
+        return value is not None and int(value) >= 0
+    except ValueError:
+        return False
 
 
 def parse_flags(cmd: list[str]) -> dict:
@@ -199,6 +219,15 @@ _VLLM_NON_TORCH_RX = re.compile(
 _VLLM_CUDA_GRAPH_RX = re.compile(
     r"Graph capturing finished in\s+[\d.]+\s*secs?,\s*took\s+([\d.]+)\s*(GiB|GB|MiB|MB)\b", re.I
 )
+_VLLM_INFO_PEAK_ACT_RX = re.compile(
+    r"([\d.]+)\s*(GiB|GB|MiB|MB)\s+for\s+peak\s+activation\b", re.I
+)
+_VLLM_INFO_CUDAGRAPH_RX = re.compile(
+    r"([\d.]+)\s*(GiB|GB|MiB|MB)\s+for\s+CUDAGraph\s+memory\b", re.I
+)
+_VLLM_INFO_KV_IN_USE_RX = re.compile(
+    r"Current\s+kv\s+cache\s+memory\s+in\s+use\s+is\s+([\d.]+)\s*(GiB|GB|MiB|MB)\b", re.I
+)
 _VLLM_ISO_TS_RX = re.compile(
     r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"
 )
@@ -208,11 +237,15 @@ _VLLM_INIT_BYTES_RX = re.compile(
     rb"Available KV cache memory:|reserved for KV Cache is|KV cache size:|#\s*GPU blocks:|"
     rb"torch peak memory increase|PyTorch activation peak memory takes|"
     rb"non[-_ ]torch(?: forward)?(?: increase)? memory|non_torch_memory takes|"
-    rb"Graph capturing finished in)",
+    rb"Graph capturing finished in|for peak activation|for CUDAGraph memory|"
+    rb"Current kv cache memory in use is)",
     re.I,
 )
 
 _vllm_log_cache: dict[tuple[str, float], tuple[tuple[int, int, int], VllmInitProfile | None]] = {}
+_vllm_docker_log_cache: dict[tuple[str, float], tuple[str | None, float, VllmInitProfile | None]] = {}
+_VLLM_DOCKER_CHECK_TTL = 5.0
+_VLLM_DOCKER_FAIL_TTL = 10.0
 
 
 @dataclass
@@ -425,6 +458,27 @@ def parse_vllm_init_log(path: str, process_start: float = 0.0) -> VllmInitProfil
     except OSError:
         return None
 
+    result = _parse_vllm_init_lines(
+        lines,
+        path=path,
+        file_mtime=st.st_mtime,
+        process_start=process_start,
+    )
+
+    if len(_vllm_log_cache) > 128:
+        _vllm_log_cache.clear()
+    _vllm_log_cache[cache_key] = (sig, result)
+    return result
+
+
+def _parse_vllm_init_lines(
+    lines: list[str],
+    *,
+    path: str,
+    file_mtime: float | None,
+    process_start: float | None,
+) -> VllmInitProfile | None:
+    """Extract the latest vLLM initialization memory profile from decoded log lines."""
     def _empty_block() -> dict:
         return {
             "weights_bytes": None,
@@ -432,6 +486,7 @@ def parse_vllm_init_log(path: str, process_start: float = 0.0) -> VllmInitProfil
             "kv_cache_size_tokens": None,
             "torch_peak_increase_bytes": None,
             "non_torch_increase_bytes": None,
+            "info_peak_activation_bytes": None,
             "cuda_graph_bytes": None,
             "num_gpu_blocks": None,
             "timestamp": None,
@@ -462,15 +517,21 @@ def parse_vllm_init_log(path: str, process_start: float = 0.0) -> VllmInitProfil
         w_prof = _parse_bytes_match(_VLLM_PROFILE_WEIGHTS_RX.search(text))
         kv_avail = _parse_bytes_match(_VLLM_KV_AVAIL_RX.search(text))
         kv_res = _parse_bytes_match(_VLLM_KV_RESERVED_RX.search(text))
+        kv_in_use = _parse_bytes_match(_VLLM_INFO_KV_IN_USE_RX.search(text))
         kv_toks = _parse_int_match(_VLLM_KV_TOKENS_RX.search(text))
         gpu_blocks = _parse_int_match(_VLLM_GPU_BLOCKS_RX.search(text))
         torch_peak = _parse_bytes_match(_VLLM_TORCH_PEAK_RX.search(text))
         non_torch = _parse_bytes_match(_VLLM_NON_TORCH_RX.search(text))
+        info_peak_act = _parse_bytes_match(_VLLM_INFO_PEAK_ACT_RX.search(text))
         cuda_graph = _parse_bytes_match(_VLLM_CUDA_GRAPH_RX.search(text))
+        info_cuda_graph = _parse_bytes_match(_VLLM_INFO_CUDAGRAPH_RX.search(text))
 
         any_metric = any(
             v is not None
-            for v in (w_load, w_prof, kv_avail, kv_res, kv_toks, gpu_blocks, torch_peak, non_torch, cuda_graph)
+            for v in (
+                w_load, w_prof, kv_avail, kv_res, kv_in_use, kv_toks, gpu_blocks,
+                torch_peak, non_torch, info_peak_act, cuda_graph, info_cuda_graph,
+            )
         )
         if not any_metric:
             continue
@@ -489,6 +550,8 @@ def parse_vllm_init_log(path: str, process_start: float = 0.0) -> VllmInitProfil
             block["kv_allocated_bytes"] = kv_avail
         elif kv_res is not None and block["kv_allocated_bytes"] is None:
             block["kv_allocated_bytes"] = kv_res
+        elif kv_in_use is not None and block["kv_allocated_bytes"] is None:
+            block["kv_allocated_bytes"] = kv_in_use
 
         if kv_toks is not None:
             block["kv_cache_size_tokens"] = kv_toks
@@ -498,8 +561,12 @@ def parse_vllm_init_log(path: str, process_start: float = 0.0) -> VllmInitProfil
             block["torch_peak_increase_bytes"] = torch_peak
         if non_torch is not None:
             block["non_torch_increase_bytes"] = non_torch
+        if info_peak_act is not None:
+            block["info_peak_activation_bytes"] = info_peak_act
         if cuda_graph is not None:
             block["cuda_graph_bytes"] = cuda_graph
+        elif info_cuda_graph is not None and block["cuda_graph_bytes"] is None:
+            block["cuda_graph_bytes"] = info_cuda_graph
 
         block["has_metric"] = True
         if ts_str is not None:
@@ -508,40 +575,112 @@ def parse_vllm_init_log(path: str, process_start: float = 0.0) -> VllmInitProfil
             block["timestamp_epoch"] = ts_epoch
 
     if not block["has_metric"]:
-        result: VllmInitProfile | None = None
+        return None
+
+    tp = block["torch_peak_increase_bytes"]
+    nt = block["non_torch_increase_bytes"]
+    info_pa = block["info_peak_activation_bytes"]
+    if tp is not None:
+        act_peak: int | None = tp + (nt or 0)
+    elif info_pa is not None:
+        act_peak = info_pa
+    elif nt is not None:
+        act_peak = nt
     else:
-        tp = block["torch_peak_increase_bytes"]
-        nt = block["non_torch_increase_bytes"]
-        if tp is not None:
-            act_peak: int | None = tp + (nt or 0)
-        elif nt is not None:
-            act_peak = nt
-        else:
-            act_peak = None
+        act_peak = None
 
-        file_mtime = st.st_mtime
-        stale, stale_reason = _vllm_profile_staleness(block["timestamp_epoch"], file_mtime, process_start)
+    stale, stale_reason = _vllm_profile_staleness(block["timestamp_epoch"], file_mtime, process_start)
 
-        result = VllmInitProfile(
-            path=path,
-            weights_bytes=block["weights_bytes"],
-            kv_allocated_bytes=block["kv_allocated_bytes"],
-            kv_cache_size_tokens=block["kv_cache_size_tokens"],
-            torch_peak_increase_bytes=tp,
-            non_torch_increase_bytes=nt,
-            activation_peak_bytes=act_peak,
-            cuda_graph_bytes=block["cuda_graph_bytes"],
-            num_gpu_blocks=block["num_gpu_blocks"],
-            timestamp=block["timestamp"],
-            timestamp_epoch=block["timestamp_epoch"],
-            file_mtime=file_mtime,
-            stale=stale,
-            stale_reason=stale_reason,
+    return VllmInitProfile(
+        path=path,
+        weights_bytes=block["weights_bytes"],
+        kv_allocated_bytes=block["kv_allocated_bytes"],
+        kv_cache_size_tokens=block["kv_cache_size_tokens"],
+        torch_peak_increase_bytes=tp,
+        non_torch_increase_bytes=nt,
+        activation_peak_bytes=act_peak,
+        cuda_graph_bytes=block["cuda_graph_bytes"],
+        num_gpu_blocks=block["num_gpu_blocks"],
+        timestamp=block["timestamp"],
+        timestamp_epoch=block["timestamp_epoch"],
+        file_mtime=file_mtime,
+        stale=stale,
+        stale_reason=stale_reason,
+    )
+
+
+def parse_vllm_docker_logs(
+    container: str,
+    *,
+    process_start: float | None = None,
+    timeout_s: float = 3.0,
+) -> VllmInitProfile | None:
+    """Parse vLLM startup memory metrics from `docker logs <container>`, cached per container start."""
+    name = (container or "").strip()
+    if not name or any(ch.isspace() for ch in name):
+        return None
+    now = time.monotonic()
+    cache_key = (name, round(process_start or 0.0, 1))
+    cached = _vllm_docker_log_cache.get(cache_key)
+    if cached is not None:
+        prev_sig, checked_at, prev_profile = cached
+        ttl = _VLLM_DOCKER_FAIL_TTL if prev_sig is None else _VLLM_DOCKER_CHECK_TTL
+        if now - checked_at < ttl:
+            return prev_profile
+
+    try:
+        insp = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Id}} {{.State.StartedAt}}", name],
+            capture_output=True,
+            text=True,
+            timeout=min(timeout_s, 2.0),
+            check=False,
         )
+    except (OSError, subprocess.SubprocessError):
+        _vllm_docker_log_cache[cache_key] = (None, now, None)
+        return None
 
-    if len(_vllm_log_cache) > 128:
-        _vllm_log_cache.clear()
-    _vllm_log_cache[cache_key] = (sig, result)
+    if insp.returncode != 0 or not insp.stdout.strip():
+        _vllm_docker_log_cache[cache_key] = (None, now, None)
+        return None
+
+    parts = insp.stdout.strip().split(None, 1)
+    cid = parts[0]
+    started_raw = parts[1].strip() if len(parts) > 1 else ""
+    sig = f"{cid}:{started_raw}"
+
+    if cached is not None and cached[0] == sig:
+        _vllm_docker_log_cache[cache_key] = (sig, now, cached[2])
+        return cached[2]
+
+    _, started_epoch = _parse_vllm_timestamp(started_raw)
+    try:
+        logs_proc = subprocess.run(
+            ["docker", "logs", name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        _vllm_docker_log_cache[cache_key] = (None, now, None)
+        return None
+
+    if logs_proc.returncode != 0 or not logs_proc.stdout:
+        _vllm_docker_log_cache[cache_key] = (sig, now, None)
+        return None
+
+    raw_bytes = logs_proc.stdout
+    lines = _read_latest_vllm_init_lines(io.BytesIO(raw_bytes), len(raw_bytes))
+    result = _parse_vllm_init_lines(
+        lines,
+        path=f"docker://{name}",
+        file_mtime=started_epoch if started_epoch is not None else time.time(),
+        process_start=process_start,
+    )
+    if len(_vllm_docker_log_cache) > 64:
+        _vllm_docker_log_cache.clear()
+    _vllm_docker_log_cache[cache_key] = (sig, now, result)
     return result
 
 
@@ -632,6 +771,10 @@ class ServerInfo:
     requests_waiting: int | None = None
     kv_cache_usage: float | None = None  # fraction 0-1 of KV-cache pool, not of GPU memory
     cache_config: dict | None = None  # vLLM only: parsed vllm:cache_config_info labels
+    # llama-server only: /props "is_sleeping" (model unloaded by --sleep-idle-seconds). None when not reported.
+    sleeping: bool | None = None
+    # llama-server only: endpoints left out so polling doesn't wake the model or hold off its sleep. Kept out of JSON.
+    skipped: tuple[str, ...] = field(default=(), metadata={"json": False})
     # vLLM only: last token-counter reading, the baseline for the next probe's rates. Kept out of JSON.
     token_sample: TokenSample | None = field(default=None, repr=False, compare=False, metadata={"json": False})
     probed_at: float | None = field(default=None, repr=False, compare=False, metadata={"json": False})
@@ -916,6 +1059,22 @@ def server_gauge_text(s: ServerInfo) -> str | None:
     return f"{source} (runtime-reported): requests running {running}, waiting {waiting}, KV-cache pool {kv}"
 
 
+def sleep_note(s: ServerInfo) -> str | None:
+    """Why llama-server slot or gauge readings are missing on purpose, or None when nothing was skipped."""
+    if s.sleeping:
+        return ("llama-server reports it is sleeping (--sleep-idle-seconds): it has unloaded its model until the "
+                "next request. /slots and /metrics are not polled while it sleeps, because /slots would reload "
+                "the model, so busy slots and gauges are unknown.")
+    if not s.skipped:
+        return None
+    note = ("llama-server was started with --sleep-idle-seconds. /slots is not polled, because each request "
+            "restarts its idle timer and the model would never unload, so busy slots are unknown.")
+    if "/metrics" in s.skipped:
+        note += (" /metrics is skipped too: llama.cpp builds before b10519 also count it as activity, and this "
+                 "server reports an older build or none.")
+    return note
+
+
 def vllm_rate_text(s: ServerInfo) -> str | None:
     """One line for vLLM's derived token rates, or None before two usable readings. 0 stays 0."""
     if s.kind != "vllm" or (s.prompt_tok_s is None and s.gen_tok_s is None):
@@ -1073,13 +1232,25 @@ def probe_vllm_url(base_url: str, prev: ServerInfo | None = None, key: str | Non
     return s
 
 
+METRICS_IDLE_SAFE_BUILD = 10519  # first llama.cpp build where GET /metrics doesn't reset the sleep timer
+
+
+def _llama_build(props: dict) -> int | None:
+    """llama.cpp build number from /props build_info ("b12633-abc1234"), or None."""
+    match = re.match(r"b(\d+)-", str(props.get("build_info") or ""))
+    return int(match.group(1)) if match else None
+
+
 def probe_server(port: int, prev: ServerInfo | None = None, key: str | None = None,
-                 kind: str | None = None, *,
+                 kind: str | None = None, sleep_idle: bool = False, *,
                  extra_model_ids: list[str] | tuple[str, ...] | None = None) -> ServerInfo | None:
     """Read-only GETs. Never calls inference, load or download endpoints.
 
     Returns UNAUTHORIZED when the port answers 401 and no key (or a wrong one) was sent. Probing stops there,
     so a locked server logs one rejected request per probe instead of one per endpoint.
+
+    sleep_idle: the server's command line enables --sleep-idle-seconds. llama-server counts every /slots
+    request as activity, so polling it would keep the model loaded forever; /slots is then never sent.
     """
     base = f"http://127.0.0.1:{port}"
     if kind == "foundry-local":
@@ -1106,13 +1277,25 @@ def probe_server(port: int, prev: ServerInfo | None = None, key: str | None = No
         else:
             v1 = _get(base + "/v1/models", key=key)
             s.models = llama_server_models(v1, s.model_path) if isinstance(v1, dict) else []
-        slots = _get(base + "/slots", key=key)
+        sleeping = props.get("is_sleeping")
+        s.sleeping = sleeping if isinstance(sleeping, bool) else None
+        # /props and /v1/models never count as activity. /slots always does, and on a sleeping server it
+        # blocks until the model is reloaded. /metrics stopped counting in llama.cpp b10519 (PR #27376);
+        # before that build it was an ordinary task too. A sleeping server's /metrics is a pre-sleep snapshot.
+        build = _llama_build(props)
+        skipped = []
+        if s.sleeping or sleep_idle:
+            skipped.append("/slots")
+        if s.sleeping or (sleep_idle and (build is None or build < METRICS_IDLE_SAFE_BUILD)):
+            skipped.append("/metrics")
+        s.skipped = tuple(skipped)
+        slots = None if "/slots" in skipped else _get(base + "/slots", key=key)
         if isinstance(slots, list) and all(
                 isinstance(slot, dict) and isinstance(slot.get("is_processing"), bool) for slot in slots):
             s.slots_total = len(slots)
             s.slots_busy = sum(1 for slot in slots if slot["is_processing"])
             s.requests_running = s.slots_busy
-        metrics = _get(base + "/metrics", key=key)
+        metrics = None if "/metrics" in skipped else _get(base + "/metrics", key=key)
         if isinstance(metrics, str):
             s.gen_tok_s = _metric(metrics, "predicted_tokens_seconds")
             s.prompt_tok_s = _metric(metrics, "prompt_tokens_seconds")
@@ -1156,7 +1339,7 @@ class ServerProber:
         return port, kind, origin, hashlib.sha256(key.encode()).digest() if key else None
 
     def get(self, ports: list[int], key: str | None = None, *, kind: str | None = None,
-            origin: object = "process",
+            origin: object = "process", sleep_idle: bool = False,
             extra_model_ids: list[str] | tuple[str, ...] | None = None) -> ServerInfo | None:
         now = time.time()
         for port in ports:
@@ -1167,9 +1350,10 @@ class ServerProber:
             else:
                 if extra_model_ids:
                     info = probe_server(port, self._last.get(identity), key, kind=kind,
-                                        extra_model_ids=extra_model_ids)
+                                        sleep_idle=sleep_idle, extra_model_ids=extra_model_ids)
                 else:
-                    info = probe_server(port, self._last.get(identity), key, kind=kind)
+                    info = probe_server(port, self._last.get(identity), key, kind=kind,
+                                        sleep_idle=sleep_idle)
                 if info is UNAUTHORIZED:
                     self._locked.add(identity)
                     self.locked.add(port)
@@ -1344,8 +1528,9 @@ def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: Server
     """Mark files a runtime API also reports; return the API entries that matched this process."""
     matched: list[dict] = []
     # llama-server reports -m as it was typed, so a relative path belongs to the server's cwd, not ours.
+    # A sleeping server still reports its model_path, but has unloaded the model: that is not residency evidence.
     path = target_path(pid, server.model_path) if server and server.kind == "llama-server" and server.model_path \
-        else None
+        and not server.sleeping else None
     if path:
         key = file_key(path)
         hit = next((f for f in files if file_key(f.path) == key), None)
@@ -1579,6 +1764,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                vllm_notes: list[str] | None = None) -> LlmView:
     v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
                 server_source=(server_source or "process") if server else None)
+    if server and server.kind == "llama-server" and (note := sleep_note(server)):
+        v.notes.append(note)
     if server and server.kind == "vllm":
         source = {
             "parent": "parent process",

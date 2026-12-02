@@ -36,11 +36,39 @@ class SummaryTests(unittest.TestCase):
                    snap(2, used=3 * GiB, device=None)]
         m = summarize(samples)["runs"][0]["metrics"]
         self.assertEqual(m["vram_used"], {"label": "VRAM used", "unit": "bytes", "avg": 2 * GiB, "peak": 3 * GiB,
-                                          "readings": 2})
+                                          "readings": 2, "peak_at": 2})
         self.assertEqual(m["gpu_load"]["peak"], 122.3)  # never capped
         self.assertNotIn("temperature", m)  # no readings: left out, not shown as 0
         self.assertNotIn("shared_used", m)
         self.assertNotIn("system_cpu", m)
+        self.assertNotIn("peak_at", m["gpu_load"])
+
+    def test_vram_peak_time_is_the_earliest_sample_and_stays_out_of_the_bytes(self):
+        samples = [snap(10, used=GiB, device={"util_gpu": 99}),
+                   snap(20, used=None),
+                   snap(30, used=GiB),
+                   snap(40, used=0)]
+        samples[1]["shared_used"] = 9 * GiB
+        samples[1]["processes"] = [proc("big", 9 * GiB, 1)]
+        metric = summarize(samples)["runs"][0]["metrics"]["vram_used"]
+        self.assertEqual(metric["peak"], GiB)
+        self.assertEqual(metric["peak_at"], 10)
+        self.assertIn("10.000 unix", to_text(summarize(samples)))
+        self.assertNotIn("peak_at", summarize(samples)["runs"][0]["metrics"]["gpu_load"])
+
+    def test_a_recorded_vram_zero_still_has_a_peak_time(self):
+        metric = summarize([snap(5, used=None), snap(8, used=0)])["runs"][0]["metrics"]["vram_used"]
+        self.assertEqual((metric["peak"], metric["peak_at"]), (0, 8))
+
+    def test_no_vram_reading_omits_the_peak_time(self):
+        run = summarize([snap(1, used=None), snap(2, used=float("nan"))])["runs"][0]
+        self.assertNotIn("vram_used", run["metrics"])
+        self.assertNotIn("peaked at", to_text(summarize([snap(1, used=None)])))
+
+    def test_each_run_keeps_its_own_vram_peak_time(self):
+        samples = [snap(0, used=GiB), snap(1, used=2 * GiB), snap(500, used=4 * GiB), snap(501, used=GiB)]
+        runs = summarize(samples)["runs"]
+        self.assertEqual([r["metrics"]["vram_used"]["peak_at"] for r in runs], [1, 500])
 
     def test_system_section_is_used_when_present(self):
         sys_ok = {"cpu": {"pct": 10.0}, "ram": {"used": 8 * GiB}}
@@ -175,6 +203,57 @@ class SummaryTests(unittest.TestCase):
         rebooted = dict(snap(2), adapter={"luid": 2})
 
         self.assertEqual(split_runs([first, older, rebooted]), [[first, older, rebooted]])
+
+    def test_mixed_power_and_temperature_sources_are_labelled_mixed(self):
+        samples = [snap(0, device={"temp": 60, "temp_kind": "", "power_w": 100, "power_kind": "Board"}),
+                   snap(1, device={"temp": 70, "temp_kind": "CPU package", "power_w": 50, "power_kind": "RAPL uncore"})]
+        m = summarize(samples)["runs"][0]["metrics"]
+        # numbers are untouched: only the label changes
+        self.assertEqual((m["power"]["avg"], m["power"]["peak"], m["power"]["readings"]), (75.0, 100, 2))
+        self.assertEqual((m["temperature"]["avg"], m["temperature"]["peak"], m["temperature"]["readings"]), (65.0, 70, 2))
+        self.assertEqual(m["power"]["source"], "mixed")
+        self.assertEqual(m["temperature"]["source"], "mixed")
+        text = to_text(summarize(samples))
+        self.assertIn("temperature (mixed)", text)
+        self.assertIn("power (mixed)", text)
+
+    def test_single_source_label_is_kept(self):
+        samples = [snap(0, device={"temp": 60, "temp_kind": "CPU package", "power_w": 100, "power_kind": "Board"}),
+                   snap(1, device={"temp": 70, "temp_kind": "CPU package", "power_w": 50, "power_kind": "Board"})]
+        m = summarize(samples)["runs"][0]["metrics"]
+        self.assertEqual(m["power"]["source"], "Board")
+        self.assertEqual(m["temperature"]["source"], "CPU package")
+
+    def test_own_sensor_only_has_no_source_label(self):
+        samples = [snap(0, device={"temp": 60, "temp_kind": "", "power_w": 100, "power_kind": ""}),
+                   snap(1, device={"temp": 70, "temp_kind": "", "power_w": 50, "power_kind": ""})]
+        m = summarize(samples)["runs"][0]["metrics"]
+        self.assertNotIn("source", m["power"])
+        self.assertNotIn("source", m["temperature"])
+
+    def test_kind_from_a_null_reading_does_not_label_real_readings(self):
+        samples = [snap(0, device={"temp": None, "temp_kind": "CPU package", "power_w": None, "power_kind": "Board"}),
+                   snap(1, device={"temp": 60, "temp_kind": "", "power_w": 100, "power_kind": ""})]
+        m = summarize(samples)["runs"][0]["metrics"]
+        self.assertNotIn("source", m["power"])
+        self.assertNotIn("source", m["temperature"])
+        self.assertEqual((m["power"]["avg"], m["power"]["peak"]), (100.0, 100))
+        self.assertEqual((m["temperature"]["avg"], m["temperature"]["peak"]), (60.0, 60))
+
+    def test_missing_source_kind_does_not_overclaim_for_numeric_readings(self):
+        for missing_kind in (None, "absent"):
+            with self.subTest(missing_kind=missing_kind):
+                old_device = {"temp": 60, "power_w": 100}
+                if missing_kind is None:
+                    old_device.update(temp_kind=None, power_kind=None)
+                samples = [
+                    snap(0, device=old_device),
+                    snap(1, device={"temp": 70, "temp_kind": "CPU package",
+                                    "power_w": 50, "power_kind": "RAPL uncore"}),
+                ]
+                metrics = summarize(samples)["runs"][0]["metrics"]
+                self.assertNotIn("source", metrics["temperature"])
+                self.assertNotIn("source", metrics["power"])
 
     def test_load_skips_lines_that_do_not_parse(self):
         with tempfile.TemporaryDirectory() as d:

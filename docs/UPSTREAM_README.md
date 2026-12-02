@@ -3,8 +3,9 @@
 **An `htop` for what's inside your GPU, not just how full it is.**
 
 Windows with NVIDIA/AMD telemetry and Intel WDDM activity, plus Linux and WSL support (NVIDIA
-everywhere, AMD and Intel on native Linux; see
-[Linux and WSL](#linux-and-wsl)) and macOS on Apple Silicon (see [macOS](#macos-apple-silicon)). A terminal UI
+everywhere, AMD, Intel, and ARM Mali on native Linux; see
+[Linux and WSL](#linux-and-wsl)) and macOS on Apple Silicon and Intel (see
+[macOS](#macos-apple-silicon-and-intel)). A terminal UI
 that connects per-process GPU memory and engine activity with loaded runtimes, model files, and
 LLM buffer breakdowns.
 
@@ -79,6 +80,15 @@ During desktop/browser activity, WDDM reported per-process VRAM and AMD ADL repo
 clocks, and ASIC power; temperature, memory activity, and PCIe readings were unavailable. Vulkan/ROCm
 workloads were not tested on this machine.
 
+Windows 10 live check, reported by a contributor and not repeated by the maintainer: Windows 10 Pro 22H2
+(build 19045, Korean display language), GeForce RTX 2080 SUPER (Turing, WDDM), NVIDIA driver 610.74,
+gputaskman 0.4.5 from PyPI. Every process row used `Local Usage` / `Non Local Usage`; no fallback counter
+was selected. A D3D12 test process holding four committed 256 MiB default-heap buffers appeared as a new
+1.01 GB row; `diff` reported dedicated +1.02 GB and attributed +1.03 GB, `nvidia-smi` rose by 1036 MiB, and
+both returned to baseline after the process exited. `nvidia-smi` listed every process's memory as `[N/A]`.
+In the same session, DWM's `Dedicated Usage` read 1.34 GiB against 275 MiB of `Local Usage`.
+The interactive TUI was not exercised.
+
 Intel and Qualcomm adapters on Windows can use WDDM's per-process memory and engine counters. When those
 counters are available, device GPU activity is the busiest WDDM engine after combining its process counters.
 An Intel or Qualcomm adapter reporting at most 512 MiB of dedicated memory and more shared system memory is
@@ -133,6 +143,7 @@ skips the consistency check, so do not use it after changing dependencies.
 Tagged releases include portable Linux builds: `gputaskman-VERSION-linux-x64.tar.gz` and
 `gputaskman-VERSION-linux-arm64.tar.gz`. They need glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
 or newer) and an NVIDIA driver (or, on native Linux, an AMD GPU on the `amdgpu` driver, an Intel GPU on `i915`,
+an ARM Mali GPU on `panfrost`/`panthor`,
 or a Huawei Ascend 310P with `npu-smi`). NVIDIA works natively, in containers, and in WSL:
 
 ```bash
@@ -166,6 +177,13 @@ Ascend container and PID-namespace behavior is not validated.
 | Spill / Paged | Not available (blank) | Windows rows only | Not available |
 | WSL VM total, Windows apps | — | Windows host counters | — |
 | Runtimes, model files, LLM breakdown | `/proc/<pid>/maps`, command line | Same | Same |
+
+On NVIDIA, device VRAM uses NVML's v2 memory reading when available, consistent with the device telemetry
+reading. If v2 is unavailable, the legacy reading is used and reported as such; it may include
+driver-reserved memory, and `device.mem_reserved` is `null` because the legacy API does not provide it.
+The TUI's free memory is NVML's own free reading (`device.mem_free` in JSON),
+not total minus used; it is omitted when unavailable. Windows WDDM uses a different adapter counter,
+so its value need not match NVML.
 
 **Native Linux** reads per-process memory from NVML's running compute and graphics process lists
 and per-process SM, encoder, and decoder load from NVML utilization samples. Linux has no
@@ -225,6 +243,35 @@ against 1218 MiB, and `gputaskman diff` put the device change at +1.20 GB, again
 matched the GGUF-based estimates; these log events are history, not current allocation measurements.
 During generation the TUI showed the server at 96% GPU% against 95% from
 `nvidia-smi pmon`.
+
+**ARM Mali GPUs on native Linux** are detected with the upstream `panfrost` and `panthor` DRM
+drivers, including render-only devices. This does not support proprietary `/dev/mali*` drivers or
+older Mali GPUs using `lima`. ARM64 CPU support alone does not imply support for its GPU.
+No vendor library or extra package is needed.
+
+Mali uses unified system RAM, not dedicated VRAM. A client's `drm-resident-memory` bytes appear
+in the VRAM column only when its `drm-shared-memory` (and every other reported shared region)
+is zero, it has one visible holder, and it was opened through a render node. Otherwise VRAM is
+`n/a`; reachable system bytes remain available as `gtt_resident_bytes` in JSON and in the inspector,
+never summed. Missing or malformed counters are unknown, not zero. Device-wide used/total memory,
+free memory, and GPU load remain unavailable rather than treating system RAM as GPU capacity or
+summing clients. Shared and Paged stay unavailable.
+
+Per-process load uses `drm-engine-*` nanosecond deltas when supplied by the kernel. Older kernels
+or disabled profiling may provide no timing counters, so load stays `n/a` independently of memory.
+Profiling is administrator-managed; gputaskman never writes sysfs settings or enables it.
+Panfrost's kernel timings include CPU scheduling/interrupt latency, not just hardware execution time.
+Platform GPUs have no PCI address: processes are paired through the exact device's DRM nodes,
+not the driver name or GPU index. GPU model names remain generic when the driver exposes no model.
+Interfaces: [DRM fdinfo](https://docs.kernel.org/gpu/drm-usage-stats.html),
+[Panfrost](https://docs.kernel.org/gpu/panfrost.html), and
+[Panthor](https://docs.kernel.org/gpu/panthor.html).
+
+**Not validated on Mali hardware.** Tests use synthetic sysfs/fdinfo fixtures based on upstream
+kernel interfaces. To validate a board, include its GPU/SoC, distribution, kernel and driver,
+`gputaskman --list-gpus`, and `--json` output while idle and during a known graphics workload.
+Review process names and paths before sharing output. Compare the process counters with its
+`/proc/<pid>/fdinfo/<fd>`; unavailable counters are expected on older/vendor kernels.
 
 **AMD GPUs on native Linux** (the `amdgpu` driver) need no ROCm, AMD SMI, or extra package: the
 kernel already exposes what's needed.
@@ -391,13 +438,17 @@ through the same PDH array API as the Windows backend and streams them back once
   Windows and Linux PIDs are separate namespaces, so the prefix keeps them apart.
 - **Linux rows** get a size by matching `vmwp.exe`'s GPU contexts to Linux processes (below).
 
+One-shot `--once` / `--json` waits up to 15 s for a host adapter memory reading. When host data is
+incomplete or unmatched, `attributed` is `null`, not zero, and `host_status` / `counter_status` explain why.
+
 Each host counter is tracked separately: missing readings are `null` in JSON and `n/a` or blank on
 screen, not measured zeros. Engine load can still be available when memory is unknown. Paged is an
 estimate shown only when Local Usage, Non Local Usage, and Total Committed were all observed.
 
 The first host sample takes about 2.5 s; the TUI shows `starting` until then, and `--once` waits
 for it. The host adapter is paired with the NVML or AMD SMI device by memory usage, because WSL's adapter
-LUIDs differ from the host's. An ambiguous pairing shows `unmatched` instead of guessing. With other
+LUIDs differ from the host's. An ambiguous pairing, or a zero or unavailable device memory reading
+that cannot establish a match, shows `unmatched` instead of guessing. With other
 Hyper-V VMs or Windows Sandbox running, the row is labeled `VM worker` because it cannot be tied
 to WSL alone. `--no-host` turns the host stream off; without interop you get device-wide numbers
 and a list of the Linux processes that hold `/dev/dxg`, with VRAM shown as `n/a`. On AMD GPUs in WSL,
@@ -514,19 +565,19 @@ For a flake-based NixOS configuration, add this repository as a `gputaskman` inp
 The flake was contributed and checked on x86_64 NixOS 26.05; CI does not build it, and ARM64 has
 not been validated.
 
-## macOS (Apple Silicon)
+## macOS (Apple Silicon and Intel)
 
-Run from a clone (`uv run gputaskman`); there is no portable macOS download yet. Apple GPUs share
-one pool of memory with the CPU, so there is no VRAM to split and no spill/commit counters. What
-macOS exposes without root:
+Run from a clone (`uv run gputaskman`); there is no portable macOS download yet. Apple Silicon and
+Intel integrated GPUs share system memory with the CPU. Intel Macs with an AMD discrete GPU have
+separate VRAM. What macOS exposes without root:
 
 | Column | Source | Who |
 |---|---|---|
-| GPU memory (header) | IOAccelerator `PerformanceStatistics`: `Alloc system memory` (all GPU allocations) out of physical RAM | device |
-| GPU% (header) | `Device Utilization %` | device |
-| GPU% | Each Metal client (`AGXDeviceUserClient`) names its creator PID and keeps a cumulative `accumulatedGPUTime`; the rate between samples, per client (a closed client never hides the others' work) | every process |
-| VRAM | `footprint`: dirty bytes of the categories macOS charges to graphics (the `(graphics)` categories: Metal buffers, textures) | your own processes |
-| Paged | `footprint` `swapped` bytes of those same graphics categories (compressed graphics memory) | your own processes |
+| GPU memory (header) | IOAccelerator `PerformanceStatistics`: `Alloc system memory` on Apple Silicon (out of physical RAM), GART usage on Intel integrated graphics, or `inUseVidMemoryBytes` on AMD discrete graphics. The Intel GART total is `gartSizeBytes`, when available; the AMD total comes from the matching PCI device when exposed | device |
+| GPU% (header) | IOAccelerator `PerformanceStatistics`: `Device Utilization %` (or `GPU Activity(%)` when that is the driver's key) | device |
+| GPU% | Apple Silicon Metal clients (`AGXDeviceUserClient`) or Intel Mac submitters (`IOAccelSubmitter2`) report cumulative `accumulatedGPUTime`; the rate is measured per client (a closed client never hides the others' work) | every process, when the driver exposes it |
+| VRAM | `footprint`: dirty bytes of the categories macOS charges to graphics (the `(graphics)` categories: Metal buffers, textures) | your own processes on Apple Silicon / Intel integrated graphics |
+| Paged | `footprint` `swapped` bytes of those same graphics categories (compressed graphics memory) | your own processes on Apple Silicon / Intel integrated graphics |
 | Runtime, model files | Mapped files from `proc_pidinfo` region walks (psutil has no memory maps on macOS): `libggml*.dylib`, `libllama*.dylib`, `libmlx*.dylib`, `libtorch_cpu.dylib`, the Metal driver bundle | your own processes |
 
 Other users' processes (WindowServer, system daemons) show GPU% with memory `n/a`: `footprint` needs
@@ -549,7 +600,17 @@ Metal reports one GPU time per process, with no 3D/compute/copy/video split, so 
 (AI runtime, browser, compositor). Spill, clocks, power, and temperature are not available, so
 the chart picker offers only GPU and GPU memory. Paged is footprint's swapped graphics bytes, including
 a measured 0, and is `n/a` when footprint did not report `swapped` or could not read the process. It is
-not added to the VRAM column and it is not the Windows commit estimate. Handy's log is read from
+not added to the VRAM column and it is not the Windows commit estimate.
+
+Intel Macs: device and process counters have not yet been validated on Intel Mac hardware; dual-GPU
+switching and eGPUs are not validated. AMD discrete per-process VRAM is unknown: `footprint` only
+reports CPU-side graphics memory, not GPU-only allocations. Other unrecognized GPU memory counters
+remain unknown. Adapters are matched to readings by IOKit registry identity, not enumeration order.
+When multiple accelerators are present, process data is unavailable because their clients cannot yet
+be reliably paired to an individual GPU. Restart after GPU topology changes to rediscover adapters.
+A device without a usable identity or memory total is not guessed.
+
+Handy's log is read from
 `~/Library/Logs/com.pais.handy/handy.log`.
 
 Live check on an M4 Mac mini (macOS 26.3.1): a PyTorch MPS job with a 2 GiB buffer and a matmul loop
@@ -615,6 +676,7 @@ uv run --locked gputaskman diff before.json after.json   # compare two --json sn
 uv run --locked gputaskman record -o session.jsonl --duration 300   # append one --json snapshot per second for 5 minutes
 uv run --locked gputaskman replay session.jsonl                     # play that recording back, offline
 uv run --locked gputaskman summary session.jsonl   # average and peak readings and top processes of a recording
+uv run --locked gputaskman compare before.jsonl after.jsonl   # offline: did the later run use more GPU memory?
 uv run --locked gputaskman --no-host    # WSL: don't read Windows host counters through interop
 uv run --locked gputaskman --no-system  # don't sample system RAM/CPU: no panel, columns, or JSON section
 uv run --locked gputaskman --help
@@ -732,8 +794,14 @@ exception details are not printed. To validate a real TCC card, run `gputaskman 
 `nvidia-smi` under the same workload. Record the GPU, driver and workload. The same code path was run
 against a WDDM GPU (RTX 4080 SUPER, NVIDIA 630.20: adapter VRAM matched
 `nvidia-smi` to the MiB with and without a 1 GiB CUDA allocation, and every per-process number stayed
-`n/a`, as NVML documents for WDDM). It is **not validated on TCC hardware**, so per-process VRAM on a
-real TCC card is expected, not confirmed.
+`n/a`, as NVML documents for WDDM).
+
+Live check, reported by the contributor and not repeated by the maintainer: Windows, an NVIDIA
+P102-100 in TCC mode (driver 582.78, CUDA 13.0) beside two adapters Windows lists, gputaskman v0.4.2.
+The card appeared as GPU 2 (NVML index 1) with device telemetry. With `llama-server.exe` loaded,
+`nvidia-smi` and `--gpu 2 --once`, read at the same time, agreed on its per-process VRAM: 9652 MiB
+and 9.43 GB (GiB). Engine load, shared and paged memory were `n/a`, as expected.
+([#14](https://github.com/shanselman/gputaskman/issues/14))
 
 MCDM adapters use this same NVML path. Device pairing preserves the full PCI domain;
 JSON includes `adapter.pci_domain` for TCC/MCDM adapters even when telemetry is unavailable,
@@ -927,7 +995,9 @@ negative, or above-1000% Windows process-engine counter is instead unavailable (
 `engines` are `null`, with `engine_unavailable_reason`); device load derived from those counters is
 also unavailable for that adapter. A `null` is
 skipped, not counted as 0, and the `READINGS` column says how many samples had a value; a metric
-with no readings is left out. The top processes are ranked by the larger of peak VRAM and peak
+with no readings is left out. When VRAM used has a peak, the text and `peak_at` in `--json` give the
+recorded `taken` of the earliest sample at that peak. The time is not part of the byte count. The top
+processes are ranked by the larger of peak VRAM and peak
 compressed graphics; the two are not added. VRAM uses only the measured `vram_bytes` (rows with the
 same name are added together within each sample; WSL host rows stay separate), then peak GPU load.
 A process with no measured peak shows `n/a`. When a recording includes `graphics_swapped_bytes`,
@@ -940,6 +1010,22 @@ two samples are further apart than ten times the file's median interval or 60 se
 A snapshot that conflicts with a known adapter identity from earlier in the run starts a new run,
 even if the GPUs share a name and some intervening snapshots have no adapter identity.
 A slow sample or two stays inside its run; recording again tomorrow into the same file is a second run.
+
+`compare` reads two recordings, or two runs of one file, and collects nothing. It does not need a GPU.
+
+```powershell
+uv run --locked gputaskman compare baseline.jsonl candidate.jsonl
+uv run --locked gputaskman compare baseline.jsonl candidate.jsonl --vram-above-gib 8
+uv run --locked gputaskman compare sessions.jsonl sessions.jsonl --baseline-run 1 --candidate-run 2
+```
+
+`gtm compare` is the same command. Run numbers are 1-based. A file with one run uses that run. A file with several runs and no selector lists each run's GPU and time span and names the flag that picks one (`--baseline-run` or `--candidate-run`). The two runs have to be the same GPU and backend. Adapter identity follows `diff`: a PCI or vendor conflict stops the comparison, and a weak match (no PCI address, or a Windows adapter key that changed) warns and continues.
+
+The table has Baseline, Candidate, and Change. Each change is the candidate minus the baseline, from the unrounded readings. Peak and sample-average device VRAM come from recorded `vram_used`. A `null` is skipped, not counted as 0, and a measured 0 stays 0. The sample-average is the mean of the samples that had a reading, not a time-weighted mean. `--json` prints one object: the selected runs, these metrics, the process groups, and any warnings. Bytes and seconds are raw numbers, and an unknown value is `null`. A higher candidate is a normal result; the command still exits 0.
+
+`--vram-above-gib` adds two rows. The threshold is a finite number of GiB, zero or greater. Estimated time above it, and usable VRAM coverage, come from the timestamps in the selected run. Each interval is one sample to the next sample. It counts only when both samples have a finite `taken` and a device `vram_used`, and the clock moves forward. The whole duration is charged to the earlier reading, so a spike that is already over by the next sample still counts for the time between them. A reading exactly at the threshold does not count. A sample with no device reading is a break: the samples before and after it are not joined into one longer interval. The last sample adds no time after itself. A gap that split the file into two runs is outside the selected run. If at least one interval qualifies and none of the earlier readings are over the line, the estimate is 0. If no interval qualifies, the estimate is unavailable and the coverage is 0. This is a step hold of the recorded samples, not a measurement of the moments between them.
+
+Process groups use the same identity as `summary`: host and process name, with WSL host rows kept apart. Rows that share that identity in one sample are added together, then the peak is the largest of those sums. Only measured `vram_bytes` count. Inferred memory and compressed graphics stay out. Groups are matched across the two runs by that identity, so a restarted process can have a new PID. Comparable groups are ordered by the absolute peak change, then by name. A group seen on only one side is labeled, and its change is left unknown. Those peaks can fall at different samples, so the group changes are not pieces of the device change.
 
 ### Replaying a recording
 
@@ -1198,13 +1284,14 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | vLLM `/metrics` gauges and token counters | Whole probe (`/v1/models` + `/metrics` + both parses) 1.80 ms median, 1.92 ms max in 30 loopback runs; `/metrics` GET alone 0.48 ms median; on a constructed 49 KB, 511-line exposition (all counters, 16 histograms), the gauge parse is 0.41 ms and the token-counter parse 0.40 ms median (Fedora Linux 45, i7-10850H, Python 3.13.18; no vLLM runtime/GPU workload) | One extra keyless GET inside the same cached probe, only after `/v1/models` succeeds; same timeout, cap, no redirects. Token rates add no request. Real vLLM payload size and latency unmeasured |
 | Foundry Local `/models/loaded` | 7.37 ms median, 15.93 ms max in 10 warm reads; first read 9.04 ms (Windows 11 ARM64 build 28000.3231, Snapdragon X2 Elite / Adreno X2-85, driver 32.0.163.2, Foundry Local 0.14.0 with Phi-3.5-mini loaded) | One GET to the daemon's own listener, 0.5 s timeout and 4 MiB response cap; success cached 3 s, misses/401 cached 30 s. No redirects, catalog requests or inference |
 | `psutil.open_files()` | 0.6-2.5 s per process | Never |
-| AMD and Intel on Linux: DRM fdinfo scan (`readlink` every fd, read fdinfo of `/dev/dri` ones) | ~9 ms for ~8,000 fds (AMD, Linux desktop; Intel not measured) | Every refresh, only when an amdgpu or Intel card is shown; listing fds is bounded to 50 ms in the TUI and resumes next refresh, known GPU fds are still read |
+| AMD, Intel, and Mali on Linux: DRM fdinfo scan (`readlink` every fd, read fdinfo of `/dev/dri` ones) | ~9 ms for ~8,000 fds (AMD, Linux desktop; Intel and Mali not measured) | Every refresh, only when a DRM card is shown; listing fds is bounded to 50 ms in the TUI and resumes next refresh, known GPU fds are still read |
 | AMD on WSL: AMD SMI discovery and device telemetry | Radeon 860M, WSL AMD SMI/ROCDXG 1.2.2, Windows driver 32.0.22050.1003: 71.87 ms first discovery; 30 warm device samples, median 6.27 ms, max 9.09 ms, no failures | Startup discovery and per-refresh telemetry; host attribution reuses the current `/dev/dxg` holder scan. Shared sessions keep later discovery/collectors from shutting down live handles; multiple physical adapters unmeasured |
 | Ascend on Linux: `npu-smi` | Contributor reports ~0.5 s per command on an Atlas 300I Duo; not independently measured | Discovery is cached for 120 s. Each selected chip runs one `info` and one `proc-mem` command every 10 s and owns a watch process; multiple selected chips add their synchronous command costs |
 | Xe primary-GT frequency/throttle | B65, Linux 7.0.0-43-generic, 2026-11-15, 100 successful reads: 0.037 ms median / 0.383 ms max; whole `read_device`: 0.194 / 0.533 ms | Selected card per refresh; three frequency reads plus aggregate throttle snapshot. Idle hardware check; legacy per-flag fallback and active reasons have fixture coverage only |
 | Intel GPU hwmon temperature | ASUS B70, Linux 7.0.0-43-generic, 2026-11-19, 100 successful reads: 0.129 ms median / 0.324 ms max | Selected GPU's existing hwmon directory per refresh; label-priority lookup only, no new vendor library or privilege requirement |
 | Intel on Linux: performance counters + RAPL uncore (root only) | ~0.04 ms for the counters, ~0.11 ms for RAPL per refresh on the Vivobook (30 reads each) | Every refresh, only when an Intel card is shown and the counters opened; first refresh arms the baselines |
 | macOS: `ioreg` device stats + Metal clients | ~10 ms | Every refresh |
+| macOS: AMD PCI registry tree (`ioreg`) | Not measured on Intel Mac hardware | At adapter discovery and once per collector when AMD is present; 5 s command timeout, no per-refresh tree scan |
 | macOS: memory-map scan (`proc_pidinfo` region walk) | ~4 ms per process | Same policy as the memory-map scan above |
 | macOS: `footprint` GPU memory | ~70 ms per process, background thread | Busy and new processes every ~2 s, idle ones every 30 s (54 runs in 40 s with 27 GPU processes, M4 Mac mini) |
 | System RAM/CPU: process list + psutil totals | Windows (`NtQuerySystemInformation`): ~28 ms median for 995 processes (Windows 11, RTX 4080 SUPER machine, 32 threads); the contributor measured ~6 ms for ~480 processes (Windows 11, i9-13900K). Linux under WSL2 (psutil): ~3.4 ms median for 44 processes, ~9.5 ms for the first sample of 123; the per-pid reuse check (`is_running()`) adds ~0.3 ms for 44 processes, about 7 µs each | Every refresh; `--no-system` turns it off. psutil's per-process `memory_info`/`cpu_times` took ~6 s per pass for 995 processes on Windows, so it is only the non-Windows path. macOS unmeasured |
@@ -1242,6 +1329,21 @@ For llama-server, the existing `/metrics` request also reads `llamacpp:kv_cache_
 them runtime-reported for the server, not GPU-memory measurements. Running requests fall back to busy
 `/slots` when no valid processing gauge is available; `slots_busy` remains separately available.
 The new gauges have only been tested with fixture responses, not a live llama-server.
+
+llama-server can unload its model after `--sleep-idle-seconds` of inactivity, and it counts every
+`/slots` request as activity. While a llama-server reports `"is_sleeping": true` in `/props`, the probe
+sends only `/props` (plus `/v1/models` until the model is known), because `/slots` would reload the
+model; JSON shows `"sleeping": true` and the slot and gauge fields stay `null`. A sleeping server
+still reports its `model_path`, but that path is not used as `api` model evidence, because the model
+is unloaded. In router mode, gputaskman never adds `?model=` to a request, so the router answers
+`/slots` and `/metrics` with an error instead of autoloading a model. When the server's own
+command line sets `--sleep-idle-seconds` to 0 or more, `/slots` is never polled, so the idle timer can
+run out; `/metrics` is still read on llama.cpp b10519 and later (the build where it stopped counting as
+activity) and skipped on older builds or when `/props` reports no `build_info`. The inspector says
+which readings were skipped and why. A sleep timeout set through `LLAMA_ARG_SLEEP_IDLE_SECONDS` or a
+router preset can't be seen from outside the process, so those servers are still polled as before.
+`sleeping` is runtime-reported, and `null` when the server doesn't report it. This behavior has been
+tested with fixture responses based on llama.cpp's server code, not a live llama-server.
 
 The following `processes[].llm.server` JSON fields are shared by llama-server and vLLM, including in
 recordings. They are never added to measured memory totals:
@@ -1405,7 +1507,7 @@ downloads are bundled in this repository.
 |---|---|
 | `pdh.py` / `dxgi.py` | Windows counters and adapter enumeration |
 | `linux.py` | Linux backend: NVML adapters and per-process usage, container PID matching, WSL detection, `/dev/dxg` holders |
-| `drm.py` | AMD and Intel on native Linux: amdgpu and i915 cards and device readings from sysfs, per-process VRAM/GTT/engine time from DRM fdinfo |
+| `drm.py` | AMD, Intel, and Mali on native Linux: sysfs discovery, per-process resident memory/engine time from DRM fdinfo; device readings where available |
 | `wslhost.py` | WSL: interop check, Windows host counter stream, adapter pairing, context matching |
 | `macos.py` | macOS backend: IOKit device stats and per-process GPU time, `footprint` GPU memory poller, libproc memory maps |
 | `nvml.py` | NVIDIA device readings |
@@ -1421,6 +1523,7 @@ downloads are bundled in this repository.
 | `diff.py` | Before/after comparison of two `--json` snapshots |
 | `record.py` | `gputaskman record`: appends one `--json` snapshot per interval to a JSON Lines file |
 | `summary.py` | `gputaskman summary`: average and peak readings and top processes per run of a record file |
+| `compare.py` | `gputaskman compare`: offline comparison of two recorded runs |
 | `replay.py` | `gputaskman replay`: offline playback of a `record` JSON Lines file |
 
 ## Next
@@ -1428,11 +1531,11 @@ downloads are bundled in this repository.
 - Model identity for non-GGUF runtimes (ONNX Runtime, PyTorch, TensorRT) beyond installed candidates.
 - Explicit provenance and availability for every counter and estimate.
 - Reliable multi-GPU matching and per-device model placement.
-- NVIDIA TCC-mode GPUs: validation on TCC hardware, then per-process load and model breakdowns, which
+- NVIDIA TCC-mode GPUs: per-process load and model breakdowns, which
   the Windows counters would supply for a WDDM GPU.
 - Intel `xe` device-wide telemetry and controlled-load/shared-buffer validation of its per-process
   counters; Intel validation beyond the Arc A770 / UHD 730 pair.
-- macOS: a portable build and Ollama/llama.cpp/MLX validation.
+- macOS: a portable build, Intel Mac hardware validation, and Ollama/llama.cpp/MLX validation.
 - WSL: per-process GPU load for Linux rows, and Ollama's systemd journal as a log source.
 - Live throughput deltas, LM Studio validation, and per-model context accounting.
 - Opt-in ETW file-open tracing to name models loaded by read-and-close runtimes (any whisper or ONNX

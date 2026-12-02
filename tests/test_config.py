@@ -419,6 +419,42 @@ class ConfigWiringTests(unittest.TestCase):
         self.assertEqual(cfg.vllm.log_paths, [str((cfg_dir / "logs" / "shared.log").resolve())])
         self.assertEqual(cfg.vllm.endpoints[0].log_path, str((cfg_dir.parent / "shared" / "vllm.log").resolve()))
 
+    def test_docker_container_field_validation_and_redaction(self):
+        path = self.root / "docker.yaml"
+        path.write_text(
+            "vllm:\n"
+            "  endpoints:\n"
+            "    - name: glimmer-30b-weave\n"
+            "      url: http://127.0.0.1:8000\n"
+            "      docker_container: cs3-weave\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(path, env={}, cwd=self.root, home=self.root)
+        self.assertEqual(cfg.vllm.endpoints[0].docker_container, "cs3-weave")
+        self.assertEqual(cfg.redacted_dict()["vllm"]["endpoints"][0]["docker_container"], "cs3-weave")
+
+        bad_ws = self.root / "bad_docker_ws.yaml"
+        bad_ws.write_text(
+            "vllm:\n"
+            "  endpoints:\n"
+            "    - url: http://127.0.0.1:8000\n"
+            "      docker_container: 'cs3 weave'\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(ConfigError):
+            load_config(bad_ws, env={}, cwd=self.root, home=self.root)
+
+        bad_empty = self.root / "bad_docker_empty.yaml"
+        bad_empty.write_text(
+            "vllm:\n"
+            "  endpoints:\n"
+            "    - url: http://127.0.0.1:8000\n"
+            "      docker_container: ''\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(ConfigError):
+            load_config(bad_empty, env={}, cwd=self.root, home=self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,15 +2,15 @@
 
 **An `htop` for what's inside your GPU — extended for vLLM GPU Memory Breakdown, optional `config.yaml` endpoint/log knobs, and 3-pane TUI layout cycling.**
 
-> **Upstream Credit & Versioning Policy**: This repository is a vLLM-focused fork of [**shanselman/gputaskman**](https://github.com/shanselman/gputaskman) (`v0.4.5`, MIT License, Copyright Scott Hanselman).
-> To respect upstream versioning without bumping upstream patch numbers, releases use PEP 440 local SemVer tags on top of the upstream base: **`0.4.5+vllm.<major>.<minor>.<patch>`** (currently `0.4.5+vllm.0.1.2`).
-> Full upstream platform documentation (Windows WDDM/TCC, Linux DRM/Ascend, WSL2, macOS Metal, `diff`/`record`/`summary`/`replay`) is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
+> **Upstream Credit & Versioning Policy**: This repository is a vLLM-focused fork of [**shanselman/gputaskman**](https://github.com/shanselman/gputaskman) (`v0.4.6`, MIT License, Copyright Scott Hanselman).
+> To respect upstream versioning without bumping upstream patch numbers, releases use PEP 440 local SemVer tags on top of the upstream base: **`0.4.6+vllm.<major>.<minor>.<patch>`** (currently `0.4.6+vllm.0.1.0`).
+> Full upstream platform documentation (Windows WDDM/TCC, Linux DRM/Ascend/ARM Mali, WSL2, macOS Metal/Intel Mac, `diff`/`compare`/`record`/`summary`/`replay`) is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 
 ---
 
 ## 한국어 빠른 시작 (Korean Quick Start)
 
-`gputaskman-vllm`은 기존 `gputaskman` v0.4.5의 모든 기능을 100% 보존하면서, **Native(venv) 및 Docker/원격 vLLM 추론 서버**의 GPU 메모리 구성을 실시간으로 시각화하기 위해 확장된 배포판입니다.
+`gputaskman-vllm`은 기존 `gputaskman` v0.4.6의 모든 기능을 100% 보존하면서, **Native(venv) 및 Docker/원격 vLLM 추론 서버**의 GPU 메모리 구성을 실시간으로 시각화하기 위해 확장된 배포판입니다.
 
 ### 1) `uv`로 설치 (어느 폴더에서나 바로 실행)
 
@@ -28,7 +28,7 @@ uv tool install .
 
 ```bash
 gputaskman --version
-# gputaskman 0.4.5+vllm.0.1.2
+# gputaskman 0.4.6+vllm.0.1.0
 ```
 
 ### 2) 실행 방법 — 무설정 자동 감지 vs 임의 폴더 `--config <yaml>`
@@ -70,7 +70,7 @@ gputaskman --version
 
 ---
 
-## What's New in `gputaskman-vllm` (`0.4.5+vllm.0.1.2`)
+## What's New in `gputaskman-vllm` (`0.4.6+vllm.0.1.0`)
 
 ### 1. Non-Invasive Strategy B vLLM Memory Breakdown (TUI + Additive `--json`/`--once`)
 
@@ -106,6 +106,9 @@ Sources: NVML + Init Profile + Metrics
   - O(1) `/proc/<pid>/fd/{1,2}` auto-discovery of redirected stdout/stderr vLLM logs on Linux (never calls slow `psutil.open_files()`).
   - Handles naive UTC container timestamps via UTC `file_mtime` fallback so Docker logs on non-UTC hosts are not falsely marked stale.
   - Bounded reverse-chunk log scanning (up to 32 MiB) + 2 MiB head fallback + append-only incremental cache so long-running or restarted vLLM servers whose logs grow past 512 KiB never lose their startup memory profile.
+  - **Docker container log integration (`docker_container`)**: Reads startup memory profiles directly via `docker logs <container>` (cached per container ID + `StartedAt`) when host `/proc/<pid>/fd/{1,2}` or `/var/lib/docker/...-json.log` are `Permission denied`.
+  - **vLLM 0.34+ INFO `peak activation` parsing**: Extracts `Activation Peak` and `CUDAGraph memory` directly from standard `gpu_worker.py` INFO summary lines without requiring `VLLM_LOGGING_LEVEL=DEBUG`.
+  - **NVIDIA GB10 Unified Memory display**: When NVML device memory total is unsupported (`mem_total: null`) while per-process NVML VRAM and OS unified RAM are measured, renders a clearly labeled `Unified` bar (`[NVML proc / OS RAM]`) and Charts ratio without fabricating NVML JSON `vram_total` fields.
 
 ### 2. Optional `config.yaml` Knob (Works From Any Directory & Docker/Remote Topologies)
 

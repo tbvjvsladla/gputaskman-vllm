@@ -137,7 +137,8 @@ class Nvml:
             mem = self._read(N.nvmlDeviceGetMemoryInfo, h, N.nvmlMemory_v2) or self._read(N.nvmlDeviceGetMemoryInfo, h)
             if mem is not None:
                 d.mem_total, d.mem_used = mem.total, mem.used
-                d.mem_reserved = getattr(mem, "reserved", 0)
+                d.mem_reserved = getattr(mem, "reserved", None)
+                d.mem_free = getattr(mem, "free", None)
             u = self._read(N.nvmlDeviceGetUtilizationRates, h)
             if u is not None:
                 d.util_gpu, d.util_mem = u.gpu, u.memory

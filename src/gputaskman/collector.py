@@ -21,7 +21,7 @@ from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDO
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
 from .llm import (LlmView, ServerInfo, ServerProber, VllmInitProfile, api_key, build_view, gb,
-                  ollama_log_path, parse_vllm_init_log)
+                  ollama_log_path, parse_vllm_docker_logs, parse_vllm_init_log, sleep_idle_enabled)
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
 from .pdh import ENGINE_UNAVAILABLE_REASON, ProcGpu
@@ -156,9 +156,10 @@ class Snapshot:
 
     @property
     def attributed(self) -> int | None:
-        if not self.process_memory_available or self.counter_adapter_matched is False or any(
-                ("dedicated" not in p.gpu.available or (self.backend == "nvml" and not p.gpu.attributed))
-                for p in self.procs if not p.gpu.inferred_by and p.origin != "config"):
+        if ((self.backend == "wsl" and not self.host_data) or not self.process_memory_available
+                or self.counter_adapter_matched is False or any(
+                    ("dedicated" not in p.gpu.available or (self.backend == "nvml" and not p.gpu.attributed))
+                    for p in self.procs if not p.gpu.inferred_by and p.origin != "config")):
             return None
         total = int(sum(p.gpu.dedicated for p in self.procs if p.gpu.attributed))
         if self.backend == "wsl" and self.host_data and self.vram_total and total > self.vram_total:
@@ -299,6 +300,8 @@ class Collector:
             else:
                 self.counters = GpuCounters()
                 resources.callback(self.counters.close)
+                if BACKEND == "metal":
+                    self.counters.select_adapter(self.adapter, len(self.adapters) > 1)
                 self.nvml = Nvml()
                 resources.callback(self.nvml.close)
             self.amdsmi = AmdSmi(self.adapter, self.adapters)
@@ -602,10 +605,14 @@ class Collector:
         matched_ep: VllmEndpointConfig | None,
         hints: dict,
     ) -> VllmInitProfile | None:
-        """Resolve vLLM startup log: endpoint.log_path -> config.vllm.log_paths -> --log-file -> /proc/<pid>/fd/{1,2}."""
+        """Resolve vLLM startup log: endpoint.log_path -> endpoint.docker_container -> config.vllm.log_paths -> --log-file -> /proc/<pid>/fd/{1,2}."""
         proc_start = row.detail.create_time
         if matched_ep is not None and matched_ep.log_path:
             profile = parse_vllm_init_log(matched_ep.log_path, process_start=proc_start)
+            if profile is not None:
+                return profile
+        if matched_ep is not None and matched_ep.docker_container:
+            profile = parse_vllm_docker_logs(matched_ep.docker_container, process_start=proc_start)
             if profile is not None:
                 return profile
 
@@ -679,7 +686,8 @@ class Collector:
         else:
             nvs = self.nvml.sample() if self.nvml.ok else []
             nv = select_nv_device(self.adapter, nvs, self.gpu_index, self.adapters)
-        total = (nv.mem_total if nv else 0) or (self.adapter.dedicated_vram if self.adapter else 0)
+        total = (((nv.mem_total or 0) if nv else 0) if BACKEND == "metal" else
+                 (nv.mem_total if nv else 0) or (self.adapter.dedicated_vram if self.adapter else 0))
 
         used = int(a.dedicated) if a and a.dedicated is not None else (
             int(nv.mem_used) if BACKEND != "wddm" and nv and nv.mem_used is not None else None)
@@ -701,14 +709,17 @@ class Collector:
         if BACKEND == "wddm" and (missing_dedicated or
                                   (isinstance(fallbacks, set) and "dedicated" in fallbacks)):
             snap.process_memory_available = False
-        if BACKEND == "metal" and self.counters.hidden_unmeasured:
-            snap.process_memory_available = False
-            snap.counter_status = "Attributed GPU memory is unknown: some idle Metal clients have unmeasured memory."
-
+        if BACKEND == "metal":
+            notes = [self.counters.status]
+            snap.process_memory_available = self.counters.process_memory_available
+            if self.counters.hidden_unmeasured:
+                snap.process_memory_available = False
+                notes.append("Attributed GPU memory is unknown: some idle Metal clients have unmeasured memory.")
+            if not self.counters.process_available:
+                snap.process_memory_available = False
+                notes.append("Metal client query failed; per-process GPU readings are unavailable.")
+            snap.counter_status = " ".join(filter(None, notes))
         snap.host_status = self.host_status
-        if BACKEND == "metal" and not self.counters.process_available:
-            snap.process_memory_available = False
-            snap.counter_status = "Metal client query failed; per-process GPU readings are unavailable."
         if BACKEND == "wsl" and (not self.adapter or self.adapter.vendor_id == VENDOR_AMD):
             snap.counter_status = " ".join(dict.fromkeys(filter(None, (amdsmi_status(), self.amdsmi.status))))
             if self.adapter is None:
@@ -749,6 +760,13 @@ class Collector:
                     "shared memory and Paged are unknown.")))
         if self.drm_card is not None:
             snap.process_status = self.counters.drm.status
+            if nv is not None and nv.source == "Mali DRM":
+                snap.counter_status = (
+                    "Mali uses unified system memory, not dedicated VRAM. Per-process VRAM shows only "
+                    "provably private resident DRM buffers; reachable system bytes are a reference, never summed. "
+                    "Device-wide memory and load are unavailable. Per-process engine timing requires kernel "
+                    "fdinfo support and profiling enabled by the administrator; gputaskman never enables it."
+                )
             if self.drm_card.intel and nv is not None:
                 from .drm import intel_counter_status
 
@@ -765,6 +783,11 @@ class Collector:
             if process_status:
                 snap.process_memory_available = False
                 snap.counter_status = process_status
+        legacy_memory = getattr(self.counters, "legacy_memory_keys", set())
+        if self.backend in ("nvml", "wsl") and isinstance(legacy_memory, set) and luid in legacy_memory:
+            snap.counter_status = " ".join(filter(None, (
+                snap.counter_status, "NVML legacy device memory reading may include driver-reserved memory.",
+            )))
         live = [(pid, g) for pid, g in procs.items() if _is_live(g) or pid in integrated_local_pids]
         live.sort(key=lambda x: -(x[1].shown_vram or x[1].wddm_dedicated_usage or 0))
         for pid, g in live:
@@ -777,6 +800,9 @@ class Collector:
                                       ProcDetail(pid, "(unresolved host PID)"), host=True, origin="nvml"))
         if self.host is not None:  # current inferred sizes drive both scan priority and the LLM breakdown
             self._add_host_rows(snap)
+        if snap.backend == "wsl" and snap.host_data and not snap.process_memory_available:
+            snap.counter_status = " ".join(filter(None, (
+                snap.counter_status, "Windows host process memory is unavailable; attributed VRAM is unknown.")))
         if any(row.gpu.engine_reason == ENGINE_UNAVAILABLE_REASON for row in snap.procs):
             snap.counter_status = " ".join(filter(None, (
                 snap.counter_status,
@@ -852,16 +878,22 @@ class Collector:
             hints = self._vllm_launch_hints(row.detail) if vllm else None
             launch_model_ids = tuple(dict.fromkeys(hints["launch_models"])) if hints else ()
             vllm_auto_detect = True if self.config is None else self.config.vllm.auto_detect
+            # A llama-server with --sleep-idle-seconds must not see /slots polls, or it never unloads (#141).
+            own_sleep = sleep_idle_enabled(row.detail.cmdline)
+            parent_sleep = any(sleep_idle_enabled(self.inspector.get(pid).cmdline)
+                               for pid in row.detail.parents or [])
             if vllm and not vllm_auto_detect:
                 own = None
                 host = None
             else:
                 own = self.prober.get(
                     ports, key, kind=kind, origin=own_origin,
+                    sleep_idle=own_sleep,
                     extra_model_ids=launch_model_ids or None,
                 )
                 host = self.prober.get(
                     parent_ports, kind=kind, origin=parent_origin,
+                    sleep_idle=parent_sleep,
                     extra_model_ids=launch_model_ids or None,
                 )
             log = ollama_log_path() if row in ollama_runners and len(ollama_runners) == 1 else None
@@ -968,6 +1000,8 @@ class Collector:
                 if ep.match_model and not any(m.get("name") == ep.match_model for m in srv.models):
                     continue
             init_profile = parse_vllm_init_log(ep.log_path, process_start=0.0) if ep.log_path else None
+            if init_profile is None and ep.docker_container:
+                init_profile = parse_vllm_docker_logs(ep.docker_container, process_start=0.0)
             if init_profile is None and cfg.vllm.log_paths:
                 for log_path in cfg.vllm.log_paths:
                     init_profile = parse_vllm_init_log(log_path, process_start=0.0)
@@ -1034,9 +1068,13 @@ class Collector:
         # re-matching every refresh fails whenever memory moves fast (a model loading) and the rows flicker.
         luid = self._host_luid if self._host_luid in hs.adapters else match_adapter(hs, snap.vram_used)
         if luid is None:
+            if snap.vram_used is None or snap.vram_used == 0:
+                snap.host_status = "unmatched (device memory is zero or unavailable; cannot match Windows adapter)"
+                return
             # Memory can swing by GBs between the two readings while a workload loads: retry for a while.
             early = time.time() - self._host_restarted < 20
-            snap.host_status = "starting" if early else "unmatched (no Windows adapter matches this GPU's usage)"
+            snap.host_status = ("starting (no Windows adapter matches this GPU's usage; retrying)" if early else
+                                "unmatched (no Windows adapter matches this GPU's usage)")
             return
         self._host_luid = luid
         age = time.time() - hs.taken
@@ -1045,6 +1083,8 @@ class Collector:
         if a is not None:
             snap.shared_used = int(a.shared) if a.shared is not None else None
         procs = hs.procs.get(luid, {})
+        if not any("dedicated" in g.available for g in procs.values()):
+            snap.process_memory_available = False
         vm_workers = [pid for pid in procs if hs.names.get(pid, "").lower() == "vmwp"]
         host_rows: list[ProcRow] = []
         for pid, g in procs.items():

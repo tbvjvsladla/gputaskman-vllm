@@ -14,6 +14,7 @@ class DeviceTelemetry:
     mem_total: int | None = None
     mem_used: int | None = None
     mem_reserved: int | None = None
+    mem_free: int | None = None
     util_gpu: float | None = None
     util_mem: float | None = None
     enc: float | None = None

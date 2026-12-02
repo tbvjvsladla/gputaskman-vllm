@@ -24,6 +24,7 @@ from textual.worker import get_current_worker
 
 from . import __version__
 from .collector import BACKEND, Collector, ProcRow, Snapshot, enumerate_adapters, ordered_adapters
+from .dxgi import VENDOR_NVIDIA
 from .host import HostSample, HostSampler
 from .llm import (
     LOG_HISTORY_LABEL,
@@ -37,8 +38,9 @@ from .llm import (
 )
 from .nvml import NvDevice, format_metric
 from .recovery import LiveCollectors
-from .report import (DRM_RESIDENT_NOTE, METAL_NOTE, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
-                     inferred_note, intel_memory_note, vram_label, vram_total_label, wddm_fallback_note, wsl_note)
+from .report import (DRM_RESIDENT_NOTE, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
+                     inferred_note, intel_memory_note, macos_memory_label, macos_note, vram_label, vram_total_label,
+                     wddm_fallback_note, wsl_note)
 
 KIND_STYLE = {
     "LLM": "bold magenta", "decision": "bold orchid", "decision?": "orchid",
@@ -133,7 +135,12 @@ VRAM. On an integrated GPU a provably private client's system memory is its GPU 
 `xe` cards are detected but their per-process fdinfo isn't
 decoded yet (rows show `n/a`). With no device-wide memory counter, an Intel card's VRAM used is a sum over the processes
 it can inspect (local memory on a discrete card, system memory on an integrated GPU; shared buffers can be counted twice; kernel-owned memory and uninspectable processes are missing), its total is
-the size of the card's local-memory PCI window (an estimate; unknown on an integrated GPU), and free memory is not shown. Only processes you can inspect are
+the size of the card's local-memory PCI window (an estimate; unknown on an integrated GPU), and free memory is not shown.
+**ARM Mali** (`panfrost`/`panthor`) uses DRM fdinfo too: provably private resident system RAM is shown in
+the VRAM column, not dedicated VRAM; Shared/Paged and device-wide memory/load stay unavailable.
+Engine timing requires kernel support and administrator-enabled profiling; the monitor never enables it.
+Proprietary `/dev/mali*` and `lima` drivers are not supported. Mali hardware is not yet validated.
+Only processes you can inspect are
 listed, and the header says how many it couldn't; run with `sudo` to see other users'. Under **WSL**, Windows
 charges all Linux GPU memory to the VM (`vmwp.exe`), so VRAM and load are device-wide only; rows
 are Linux processes with `/dev/dxg` open and show `n/a` rather than a made-up share. When WSL
@@ -253,7 +260,31 @@ def _short_ts(ts: str | None) -> str | None:
     return s
 
 
-def render_vllm_breakdown(bd: VllmMemoryBreakdown, v: LlmView, width: int) -> list[Text]:
+def _unified_ram_total(snap: Snapshot, host: HostSample | None = None) -> int | None:
+    """Return OS unified RAM capacity when device VRAM total is unsupported (e.g. NVIDIA GB10)."""
+    if snap.vram_total:
+        return None
+    if host is not None and host.ram_total > 0:
+        return int(host.ram_total)
+    return None
+
+
+def _compact_inside(text: str) -> str:
+    """Keep process-table 'What's inside' concise so long model IDs stay visible."""
+    if text.startswith("reported (config API): "):
+        return "config: " + text[len("reported (config API): "):]
+    if text.startswith("reported (API): "):
+        return "API: " + text[len("reported (API): "):]
+    return text
+
+
+def render_vllm_breakdown(
+    bd: VllmMemoryBreakdown,
+    v: LlmView,
+    width: int,
+    *,
+    unified_ram_total: int | None = None,
+) -> list[Text]:
     """Render Strategy B vLLM Memory Breakdown as Rich Text lines."""
     lines: list[Text] = []
 
@@ -274,9 +305,13 @@ def render_vllm_breakdown(bd: VllmMemoryBreakdown, v: LlmView, width: int) -> li
         vram_line = Text("Process VRAM           ", style="bold")
         if bd.total_vram_capacity_bytes:
             vram_line.append(f"{gb(bd.total_vram_used_bytes)} / {gb(bd.total_vram_capacity_bytes)}", style="bold")
+            vram_line.append("  [NVML]", style="grey62")
+        elif unified_ram_total:
+            vram_line.append(f"{gb(bd.total_vram_used_bytes)} / {gb(unified_ram_total)}", style="bold")
+            vram_line.append("  [NVML / OS unified RAM]", style="grey62")
         else:
             vram_line.append(gb(bd.total_vram_used_bytes), style="bold")
-        vram_line.append("  [NVML]", style="grey62")
+            vram_line.append("  [NVML]", style="grey62")
         if bd.device_vram_used_bytes is not None and bd.device_vram_used_bytes != bd.total_vram_used_bytes:
             vram_line.append(f"  (device {gb(bd.device_vram_used_bytes)})", style="grey62")
         lines.append(vram_line)
@@ -328,6 +363,8 @@ def render_vllm_breakdown(bd: VllmMemoryBreakdown, v: LlmView, width: int) -> li
                 bar1_total = max(bd.total_vram_used_bytes, profile_sum, 1)
                 if bd.total_vram_capacity_bytes:
                     bar1_suffix = f" {gb(bd.total_vram_used_bytes)} / {gb(bd.total_vram_capacity_bytes)}"
+                elif unified_ram_total:
+                    bar1_suffix = f" {gb(bd.total_vram_used_bytes)} / {gb(unified_ram_total)} (unified)"
                 else:
                     bar1_suffix = f" {gb(bd.total_vram_used_bytes)}"
             elif bd.total_vram_capacity_bytes and bd.total_vram_capacity_bytes > 0:
@@ -349,13 +386,30 @@ def render_vllm_breakdown(bd: VllmMemoryBreakdown, v: LlmView, width: int) -> li
         else:
             non_overlap = [x for x in v.segments if x.kind in ("weights", "kv", "runtime", "unknown")]
             if non_overlap:
-                bar1_total = max(bd.total_vram_used_bytes or 0, sum(x.bytes for x in non_overlap), 1)
+                seg_sum = sum(x.bytes for x in non_overlap)
+                used_val = bd.total_vram_used_bytes or seg_sum
+                cap_val = bd.total_vram_capacity_bytes or unified_ram_total
+                bar1_total = max(cap_val or 0, used_val, seg_sum, 1)
+                fb_styles = [
+                    "medium_purple3" if x.kind == "unknown" else SEG_STYLE[x.kind]
+                    for x in non_overlap
+                ]
                 bar1 = Text("VRAM ")
-                bar1.append_text(stacked_bar([(x.bytes, SEG_STYLE[x.kind]) for x in non_overlap], bar1_total, bar1_width))
+                bar1.append_text(stacked_bar(
+                    [(x.bytes, st) for x, st in zip(non_overlap, fb_styles)],
+                    bar1_total,
+                    bar1_width,
+                ))
+                if bd.total_vram_capacity_bytes:
+                    bar1.append(f" {gb(used_val)} / {gb(bd.total_vram_capacity_bytes)}", style="bold")
+                elif unified_ram_total:
+                    bar1.append(f" {gb(used_val)} / {gb(unified_ram_total)} (unified)", style="bold")
+                else:
+                    bar1.append(f" {gb(used_val)}", style="bold")
                 lines.append(bar1)
                 legend = Text("     ")
-                for x in non_overlap:
-                    legend.append("■ ", style=SEG_STYLE[x.kind])
+                for x, st in zip(non_overlap, fb_styles):
+                    legend.append("■ ", style=st)
                     legend.append(f"{x.label} {gb(x.bytes)}", style="bold" if x.exact else "")
                     legend.append("  ")
                 lines.append(legend)
@@ -788,8 +842,14 @@ class GpuTaskManager(App):
             for history in (self.hist_util, self.hist_clock, self.hist_bw, self.hist_temp,
                             self.hist_power, self.hist_enc, self.hist_dec):
                 history.append(None)
-        self.hist_vram.append(100 * snap.vram_used / snap.vram_total
-                              if snap.vram_total and snap.vram_used is not None else None)
+        if snap.vram_total and snap.vram_used is not None:
+            self.hist_vram.append(100 * snap.vram_used / snap.vram_total)
+        else:
+            unified_total = _unified_ram_total(snap, self.host_sample)
+            if unified_total and snap.attributed is not None and snap.attributed > 0:
+                self.hist_vram.append(min(100.0, 100 * snap.attributed / unified_total))
+            else:
+                self.hist_vram.append(None)
 
     @staticmethod
     def _clock_kind(snap: Snapshot) -> str:
@@ -895,7 +955,8 @@ class GpuTaskManager(App):
         if self.monitoring:
             head = Text(name, style="bold")
         elif s.backend == "metal":
-            head = Text.assemble((name, "bold"), f"   {s.driver}  ", ("Metal", "bold yellow"), "  unified memory")
+            head = Text.assemble((name, "bold"), f"   {s.driver}  ", ("Metal", "bold yellow"),
+                                 f"  {macos_memory_label(s)}")
         else:
             info = (f"   driver {s.driver}" if s.driver else "") + (f"  CUDA {s.cuda}" if s.cuda else "")
             head = Text.assemble((name, "bold"), info + "  ",
@@ -909,16 +970,30 @@ class GpuTaskManager(App):
             if r.gpu.attributed and "dedicated" in r.gpu.available:
                 by_kind[r.kind] = by_kind.get(r.kind, 0) + r.gpu.dedicated
         attributed = sum(by_kind.values())
-        scale = min(1.0, s.vram_used / attributed) if attributed and s.vram_used is not None else 1.0
-        order = sorted(by_kind.items(), key=lambda kv: -kv[1])
-        parts = [(v * scale, KIND_STYLE.get(k, "white")) for k, v in order] if s.vram_used is not None else []
-        other = max(s.vram_used - attributed * scale, 0) if s.vram_used is not None else 0
-        parts.append((other, "grey35"))
-        width = max(min(self.size.width - 40, 90), 20)
-        vram = Text("GPU mem " if s.backend == "metal" else "VRAM ")
-        vram.append_text(stacked_bar(parts, s.vram_total, width))
-        used_label = gb(s.vram_used) if s.vram_used is not None else "N/A"
-        vram.append(f" {used_label} / {vram_total_label(s)}", style="bold")
+        unified_total = _unified_ram_total(s, self.host_sample)
+        unified_mode = s.vram_used is None and bool(unified_total) and attributed > 0
+        if unified_mode:
+            assert unified_total is not None
+            scale = min(1.0, unified_total / attributed)
+            order = sorted(by_kind.items(), key=lambda kv: -kv[1])
+            parts = [(v * scale, KIND_STYLE.get(k, "white")) for k, v in order]
+            other = 0.0
+            width = max(min(self.size.width - 40, 90), 20)
+            vram = Text("Unified ")
+            vram.append_text(stacked_bar(parts, unified_total, width))
+            vram.append(f" {gb(attributed)} / {gb(unified_total)}", style="bold")
+            vram.append("  [NVML proc / OS RAM]", style="grey62")
+        else:
+            scale = min(1.0, s.vram_used / attributed) if attributed and s.vram_used is not None else 1.0
+            order = sorted(by_kind.items(), key=lambda kv: -kv[1])
+            parts = [(v * scale, KIND_STYLE.get(k, "white")) for k, v in order] if s.vram_used is not None else []
+            other = max(s.vram_used - attributed * scale, 0) if s.vram_used is not None else 0
+            parts.append((other, "grey35"))
+            width = max(min(self.size.width - 40, 90), 20)
+            vram = Text("VRAM " if s.backend != "metal" or macos_memory_label(s) == "VRAM" else "GPU mem ")
+            vram.append_text(stacked_bar(parts, s.vram_total, width))
+            used_label = gb(s.vram_used) if s.vram_used is not None else "N/A"
+            vram.append(f" {used_label} / {vram_total_label(s)}", style="bold")
         legend = Text("     ")
         for k, v in order[:7]:
             legend.append("■ ", style=KIND_STYLE.get(k, "white"))
@@ -927,7 +1002,13 @@ class GpuTaskManager(App):
             legend.append("■ ", style="grey35")
             legend.append(f"unattributed {gb(other)}  ")
         if s.vram_used is not None and s.vram_total and s.shared_is_spill and not intel_memory_note(s):
-            legend.append(f"free {gb(max(s.vram_total - s.vram_used, 0))}", style="grey62")
+            nvml_memory = (s.backend == "nvml" or
+                           (s.backend == "wsl" and ((s.adapter and s.adapter.vendor_id == VENDOR_NVIDIA) or
+                                                    (nv and nv.source == "NVML"))))
+            free = nv.mem_free if nvml_memory and nv and nv.source == "NVML" else (
+                None if nvml_memory else max(s.vram_total - s.vram_used, 0))
+            if free is not None:
+                legend.append(f"free {gb(free)}", style="grey62")
         if s.shared_used is not None and s.shared_used > 64 << 20:
             legend.append(f"   shared(RAM) {gb(s.shared_used)}", style="yellow")
         if scale < 1.0:
@@ -935,7 +1016,7 @@ class GpuTaskManager(App):
         if s.backend == "wsl":
             legend.append("\n     " + wsl_note(s), style="grey62")
         if s.backend == "metal":
-            legend.append("\n     " + METAL_NOTE, style="grey62")
+            legend.append("\n     " + macos_note(s), style="grey62")
         if intel_memory_note(s):
             legend.append("\n     " + intel_memory_note(s), style="grey62")
         if s.counter_status:
@@ -1136,7 +1217,7 @@ class GpuTaskManager(App):
                 pct(e.get("copy", 0) if split else None),
                 pct(e.get("decode", 0) + e.get("encode", 0) + e.get("video", 0) if split else None),
                 *system_cells,
-                Text(r.inside, style="magenta" if r.llm else "grey62", overflow="ellipsis", no_wrap=True),
+                Text(_compact_inside(r.inside), style="magenta" if r.llm else "grey62", overflow="ellipsis", no_wrap=True),
                 *([Text("?" if s.backend == "wsl" and not r.host else str(r.gpu_index))]
                   if len(self.snapshots) > 1 else []),
                 key=r.key,
@@ -1198,8 +1279,10 @@ class GpuTaskManager(App):
             elif s.backend == "drm":
                 diag_notes.append(Text(drm_note(r.gpu), style="grey62"))
             elif s.backend == "metal":
-                diag_notes.append(Text("GPU memory n/a: footprint can't read other users' processes without root "
-                                       "(or hasn't measured this one yet). GPU% comes from Metal's per-process GPU time. "
+                reason = ("per-process GPU memory isn't measured for this adapter." if
+                          not s.adapter or s.adapter.vendor_id not in (0x106B, 0x8086) else
+                          "footprint can't read other users' processes without root or hasn't measured this one yet.")
+                diag_notes.append(Text(f"GPU memory n/a: {reason} GPU% comes from IOKit per-process GPU time. "
                                        "Compressed graphics memory is n/a for the same reason.",
                                        style="grey62"))
         if s.backend == "metal" and r.gpu.attributed:
@@ -1237,7 +1320,9 @@ class GpuTaskManager(App):
                                 "The breakdown below is not a measured per-device model placement.", style="grey70"))
             width = max(min(self.size.width - 8, 100), 20)
             if v.vllm_breakdown is not None and not v.models:
-                out.extend(render_vllm_breakdown(v.vllm_breakdown, v, width))
+                out.extend(render_vllm_breakdown(
+                    v.vllm_breakdown, v, width, unified_ram_total=_unified_ram_total(s, self.host_sample),
+                ))
             else:
                 budget = 0 if s.backend == "nvml" and r.gpu.inferred_by else (r.gpu.shown_vram or 0)
                 total = max(budget, sum(x.bytes for x in v.segments), 1)
@@ -1274,6 +1359,8 @@ class GpuTaskManager(App):
                     st.append(" (configured endpoint; API report, not worker residency)")
                 if sv.n_ctx:
                     st.append(f"  ctx {sv.n_ctx:,}")
+                if sv.sleeping:
+                    st.append("  sleeping", style="bold yellow")
                 if sv.slots_total is not None:
                     busy = "n/a" if sv.slots_busy is None else str(sv.slots_busy)
                     st.append(f"  slots busy {busy}/{sv.slots_total}")

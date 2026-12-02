@@ -70,7 +70,7 @@ def _nvml_devices() -> list[tuple[int, object]]:
 
 def enumerate_adapters() -> list[Adapter]:
     """NVIDIA GPUs through NVML, plus AMD GPUs through AMD SMI in WSL (or DRM on native Linux),
-    Intel GPUs through DRM, and Huawei Ascend NPUs through npu-smi."""
+    Intel and ARM Mali GPUs through DRM, and Huawei Ascend NPUs through npu-smi."""
     out = _nvml_adapters()
     if is_wsl():
         seen = {a.luid for a in out}
@@ -276,6 +276,7 @@ class LinuxCounters:
         self._last_ts: dict[int, int] = {}
         self.dxg_holders: set[int] = set()
         self.process_status: dict[int, str] = {}
+        self.legacy_memory_keys: set[int] = set()
         self._matcher = PidMatcher()
         # Measured NVML counters keyed by host PID; local ownership is unresolved.
         # These PIDs must never be looked up in this /proc.
@@ -335,10 +336,22 @@ class LinuxCounters:
         self._compute_pids: set[int] = set()
         self.dxg_holders = set()
         self.process_status = {}
+        self.legacy_memory_keys = set()
         for key, h in self._devices:
+            memory = None
+            version = getattr(N, "nvmlMemory_v2", None)
+            if version is not None:
+                try:
+                    memory = N.nvmlDeviceGetMemoryInfo(h, version)
+                except Exception:
+                    pass  # Older drivers can reject the v2 query.
             try:
-                adapters[key].dedicated = float(N.nvmlDeviceGetMemoryInfo(h).used)
+                if memory is None:
+                    memory = N.nvmlDeviceGetMemoryInfo(h)
+                    self.legacy_memory_keys.add(key)
+                adapters[key].dedicated = float(memory.used)
             except Exception:
+                self.legacy_memory_keys.discard(key)
                 pass
             if self.wsl:
                 continue  # NVML per-process data is empty or keyed by Windows host PIDs here

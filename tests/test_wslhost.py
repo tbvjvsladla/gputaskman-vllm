@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, mock_open, patch
@@ -138,6 +139,32 @@ class InteropTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertIsNotNone(h.latest())
         self.assertEqual(calls[0][:4], ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"])
+
+    def test_wait_requires_an_adapter_memory_reading(self):
+        partial_read, continue_stream = threading.Event(), threading.Event()
+
+        class FakeProc:
+            def __init__(self, _args, **_kw):
+                def lines():
+                    yield line([["local usage", f"pid_42_{LUID}", 0]], {}) + "\n"
+                    partial_read.set()
+                    continue_stream.wait(5)
+                    yield line([["dedicated usage", LUID, 0]], {}) + "\n"
+
+                self.stdout = lines()
+
+            def poll(self):
+                return 0
+
+        h = HostStream(exe="powershell.exe", popen=FakeProc)
+        try:
+            self.assertTrue(partial_read.wait(5))
+            self.assertFalse(h.wait(0.01))
+            continue_stream.set()
+            self.assertTrue(h.wait(5))
+            self.assertEqual(h.latest().adapters[RTX].dedicated, 0)
+        finally:
+            continue_stream.set()
 
     def test_a_bad_byte_ends_the_stream_visibly_so_it_restarts(self):
         class BadStdout:
@@ -437,6 +464,48 @@ class HostRowTests(unittest.TestCase):
         return Snapshot(taken=1, adapter=None, adapters=[], nv=None, driver="", cuda="", vram_total=24 * GiB,
                         vram_used=int(used), shared_used=0, backend="wsl", procs=[linux], host_status="")
 
+    def test_adapter_only_host_sample_does_not_claim_zero_process_memory(self):
+        sample = parse_line(line([["dedicated usage", LUID, 3 * GiB]], {}), now=time.time())
+        snap = self.snap()
+        snap.procs.clear()
+        self.collector(FakeStream(sample))._add_host_rows(snap)
+        self.assertEqual(snap.host_status, "ok")
+        self.assertIsNone(to_dict(snap)["attributed"])
+
+        sample = parse_line(line([
+            ["dedicated usage", LUID, 3 * GiB],
+            ["local usage", f"pid_42_{LUID}", 0],
+        ], {}), now=time.time())
+        snap = self.snap()
+        snap.procs.clear()
+        self.collector(FakeStream(sample))._add_host_rows(snap)
+        self.assertEqual(to_dict(snap)["attributed"], 0)
+
+    def test_incomplete_host_data_is_explained(self):
+        adapter_only = parse_line(line([["dedicated usage", LUID, 3 * GiB]], {}), now=time.time())
+        for stream, status in ((FakeStream(None, "starting"), "starting"),
+                               (FakeStream(adapter_only), "ok"), (None, "off (--no-host)")):
+            with self.subTest(status=status):
+                c = self.collector(stream)
+                c.adapter = Adapter(RTX, "NVIDIA", 0x10DE, 24 * GiB, 0, False)
+                c.adapters, c.gpu_index, c.scan_budget = [c.adapter], 0, None
+                c.host_status = status if stream is None else ""
+                c.nvml = Mock(ok=False)
+                c.counters = Mock(host_procs={})
+                c.counters.sample.return_value = ({}, {RTX: AdapterGpu(dedicated=3 * GiB)})
+                c.inspector = Mock()
+                with patch.object(collector_mod, "BACKEND", "wsl"):
+                    data = to_dict(c.sample())
+                self.assertEqual(data["host_status"], status)
+                self.assertIsNone(data["attributed"])
+                if status == "ok":
+                    self.assertIn("attributed VRAM is unknown", data["counter_status"])
+
+    def test_unmatched_adapter_has_unknown_attribution(self):
+        snap = self.snap(used=12 * GiB)
+        self.collector(FakeStream(parse_line(SAMPLE, now=time.time())))._add_host_rows(snap)
+        self.assertIsNone(snap.attributed)
+
     def test_wsl_vm_and_windows_rows(self):
         snap = self.snap()
         c = self.collector(FakeStream(parse_line(SAMPLE, now=time.time())))
@@ -643,13 +712,25 @@ class HostRowTests(unittest.TestCase):
         snap = self.snap(used=12 * GiB)
         c = self.collector(FakeStream(parse_line(SAMPLE, now=time.time())))
         c._add_host_rows(snap)
-        self.assertEqual(snap.host_status, "starting")  # retried for a while first
+        self.assertEqual(snap.host_status, "starting (no Windows adapter matches this GPU's usage; retrying)")
         c._host_restarted -= 60
         snap = self.snap(used=12 * GiB)
         c._add_host_rows(snap)
         self.assertTrue(snap.host_status.startswith("unmatched"))
         self.assertEqual(len(snap.procs), 1)
         self.assertIn("unmatched", to_text(snap))
+
+    def test_zero_or_unknown_device_usage_does_not_match_host_adapter(self):
+        c = self.collector(FakeStream(parse_line(SAMPLE, now=time.time())))
+        for used in (0, None):
+            with self.subTest(used=used):
+                snap = self.snap()
+                snap.vram_used = used
+                c._add_host_rows(snap)
+                self.assertIn("zero or unavailable", snap.host_status)
+                self.assertTrue(snap.host_status.startswith("unmatched"))
+                self.assertEqual(len(snap.procs), 1)
+                self.assertEqual(to_dict(snap)["host_status"], snap.host_status)
 
     def test_adapter_match_is_kept_while_memory_moves(self):
         c = self.collector(FakeStream(parse_line(SAMPLE, now=time.time())))
@@ -677,8 +758,10 @@ class HostRowTests(unittest.TestCase):
 
     def test_no_sample_yet_is_starting(self):
         snap = self.snap()
+        snap.procs.clear()
         self.collector(FakeStream(None, status="starting"))._add_host_rows(snap)
         self.assertEqual(snap.host_status, "starting")
+        self.assertIsNone(to_dict(snap)["attributed"])
 
     def test_interop_off_and_flag_off_never_start_powershell(self):
         with patch.object(collector_mod, "BACKEND", "wsl"), patch.object(collector_mod, "enumerate_adapters",

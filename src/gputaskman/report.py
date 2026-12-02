@@ -117,6 +117,25 @@ INTEL_MEMORY_NOTE = ("Intel: used is a sum over inspectable processes (no device
 WDDM_DEVICE_NOTE = "Windows does not report temperature, power, clocks or PCIe for this GPU."
 
 
+def macos_memory_label(s: Snapshot) -> str:
+    vendor_id = s.adapter.vendor_id if s.adapter else 0
+    return {0x1002: "VRAM", 0x8086: "shared system memory", 0x106B: "unified memory"}.get(
+        vendor_id, "GPU memory")
+
+
+def macos_note(s: Snapshot) -> str:
+    vendor_id = s.adapter.vendor_id if s.adapter else 0
+    if vendor_id == 0x1002:
+        return ("macOS AMD GPU: device VRAM is reported by IOAccelerator when available. Per-process VRAM is unknown; "
+                "footprint reports CPU-side graphics memory, not discrete VRAM.")
+    if vendor_id == 0x8086:
+        return ("macOS Intel integrated GPU: device usage is driver-reported shared system memory. Per-process graphics "
+                "footprint is partial; other users' processes show GPU% only unless run as root.")
+    if vendor_id == 0x106B:
+        return METAL_NOTE
+    return "macOS GPU memory counters are unavailable for this adapter; per-process GPU memory is unknown."
+
+
 def intel_memory_note(s: Snapshot) -> str:
     """Intel's device VRAM used is a sum over visible DRM clients and its total a PCI window size: neither is a
     device counter, so the output says so whenever it shows either."""
@@ -399,8 +418,9 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
     if s.backend == "metal":
         used = gb(s.vram_used) if s.vram_used is not None else "N/A"
         out.append(f"{name}  {s.driver}  Metal")
-        out.append(f"GPU memory {used} allocated / {gb(s.vram_total)} unified")
-        out.append(METAL_NOTE)
+        label = macos_memory_label(s)
+        out.append(f"{label} {used} allocated / {vram_total_label(s)}")
+        out.append(macos_note(s))
         if nv:
             out.append(f"GPU {format_metric(nv.util_gpu, unit='%')}")
     else:
@@ -512,7 +532,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             busy = "n/a" if sv.slots_busy is None else str(sv.slots_busy)
             total_slots = "n/a" if sv.slots_total is None else str(sv.slots_total)
             out.append(f"   server: {sv.kind} {sv.url} ctx={sv.n_ctx} slots={busy}/{total_slots}"
-                       + (f" gen={sv.gen_tok_s:.1f} tok/s" if sv.gen_tok_s is not None and sv.kind != "vllm" else ""))
+                       + (f" gen={sv.gen_tok_s:.1f} tok/s" if sv.gen_tok_s is not None and sv.kind != "vllm" else "")
+                       + (" sleeping (runtime-reported)" if sv.sleeping else ""))
             if p.llm.server_source == "parent":
                 out.append("   server source: parent process (API report, not worker residency)")
             if sv.kind in ("vllm", "foundry-local"):

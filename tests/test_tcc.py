@@ -127,8 +127,10 @@ class FakeNvml:
         if version is not None and self.v2_rejected:
             raise NvmlError(3)
         candidate = self._device(handle)
-        return SimpleNamespace(total=candidate.total, used=candidate.used, free=candidate.total - candidate.used,
-                               reserved=0)
+        memory = SimpleNamespace(total=candidate.total, used=candidate.used, free=candidate.total - candidate.used)
+        if version is not None:
+            memory.reserved = 0
+        return memory
 
     def nvmlDeviceGetComputeRunningProcesses(self, handle):
         self._call("nvmlDeviceGetComputeRunningProcesses", handle)
@@ -408,6 +410,15 @@ class CounterTests(TccTestCase):
         _, adapters = counters.sample()
         self.assertEqual(self.api.memory_requests, [MEMORY_V2, None])
         self.assertEqual(adapters[counters.adapter.luid].dedicated, GiB)
+
+    def test_device_reserved_memory_is_unknown_on_legacy_fallback(self):
+        self.api.devices = [device(0x0A, used=GiB)]
+        nvml = Nvml()
+        self.assertEqual(nvml.sample()[0].mem_reserved, 0)
+        self.api.v2_rejected = True
+        sample = nvml.sample()[0]
+        self.assertIsNone(sample.mem_reserved)
+        self.assertEqual(sample.mem_free, 23 * GiB)
 
     def test_hidden_process_memory_is_unknown_not_zero(self):
         for hidden in (None, NOT_AVAILABLE, 1 << 63):

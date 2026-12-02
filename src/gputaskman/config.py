@@ -22,6 +22,7 @@ _ALLOWED_ENDPOINT_KEYS = frozenset({
     "url",
     "name",
     "log_path",
+    "docker_container",
     "api_key",
     "api_key_env",
     "gpu_index",
@@ -95,6 +96,7 @@ class VllmEndpointConfig:
     url: str
     name: str | None = None
     log_path: str | None = None
+    docker_container: str | None = None
     api_key: str | None = field(default=None, repr=False)
     api_key_env: str | None = None
     gpu_index: int | None = None
@@ -107,6 +109,9 @@ class VllmEndpointConfig:
         self.name = _validate_optional_str(self.name, "vllm.endpoints[].name")
         raw_log = _validate_optional_str(self.log_path, "vllm.endpoints[].log_path")
         self.log_path = _expand_path(raw_log) if raw_log is not None else None
+        self.docker_container = _validate_optional_str(self.docker_container, "vllm.endpoints[].docker_container")
+        if self.docker_container is not None and any(ch.isspace() for ch in self.docker_container):
+            raise ConfigError("vllm.endpoints[].docker_container must not contain whitespace")
         if self.api_key is not None:
             if not isinstance(self.api_key, str) or not self.api_key.strip():
                 raise ConfigError("vllm.endpoints[].api_key must be a non-empty string")
@@ -133,6 +138,7 @@ class VllmEndpointConfig:
             "url": self.url,
             "name": self.name,
             "log_path": self.log_path,
+            "docker_container": self.docker_container,
             "has_api_key": bool(self.api_key or self.api_key_env),
             "api_key_env": self.api_key_env,
             "gpu_index": self.gpu_index,
@@ -207,6 +213,9 @@ def _parse_endpoint(raw: Any, index: int, home: Path | None, base_dir: Path | No
     name = _validate_optional_str(raw.get("name"), f"{prefix}.name")
     raw_log = _validate_optional_str(raw.get("log_path"), f"{prefix}.log_path")
     log_path = _expand_path(raw_log, home, base_dir) if raw_log is not None else None
+    docker_container = _validate_optional_str(raw.get("docker_container"), f"{prefix}.docker_container")
+    if docker_container is not None and any(ch.isspace() for ch in docker_container):
+        raise ConfigError(f"{prefix}.docker_container must not contain whitespace")
     raw_key = raw.get("api_key")
     if raw_key is not None and (not isinstance(raw_key, str) or not raw_key.strip()):
         raise ConfigError(f"{prefix}.api_key must be a non-empty string")
@@ -220,6 +229,7 @@ def _parse_endpoint(raw: Any, index: int, home: Path | None, base_dir: Path | No
         url=url,
         name=name,
         log_path=log_path,
+        docker_container=docker_container,
         api_key=raw_key,
         api_key_env=api_key_env,
         gpu_index=gpu_index,

@@ -29,6 +29,33 @@ def diff_main(argv: list[str]) -> None:
     print(json.dumps(result, indent=2) if args.json else to_text(result))
 
 
+def compare_main(argv: list[str]) -> None:
+    import json
+
+    ap = argparse.ArgumentParser(prog="gputaskman compare",
+                                 description="Compare two gputaskman record files: device memory, how long it stayed "
+                                             "high, and which process groups changed. Offline: nothing is read from the GPU.")
+    ap.add_argument("baseline", help="record file from the earlier workload")
+    ap.add_argument("candidate", help="record file from the later workload")
+    ap.add_argument("--baseline-run", type=int, help="1-based run to use when the baseline file has several runs")
+    ap.add_argument("--candidate-run", type=int, help="1-based run to use when the candidate file has several runs")
+    ap.add_argument("--vram-above-gib", type=float,
+                    help="also estimate seconds strictly above this many GiB of device VRAM")
+    ap.add_argument("--json", action="store_true", help="print the comparison as JSON")
+    args = ap.parse_args(argv)
+    if args.vram_above_gib is not None and (not math.isfinite(args.vram_above_gib) or args.vram_above_gib < 0):
+        ap.error("--vram-above-gib must be a finite number zero or greater")
+
+    from .compare import compare_paths, to_text
+
+    try:
+        result = compare_paths(args.baseline, args.candidate, baseline_run=args.baseline_run,
+                               candidate_run=args.candidate_run, threshold_gib=args.vram_above_gib)
+    except (OSError, UnicodeError, ValueError) as error:
+        ap.error(str(error))
+    print(json.dumps(result, indent=2) if args.json else to_text(result))
+
+
 def summary_main(argv: list[str]) -> None:
     import json
 
@@ -146,13 +173,16 @@ def main() -> None:
         return record_main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "summary":
         return summary_main(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "compare":
+        return compare_main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "replay":
         return replay_main(sys.argv[2:])
     ap = argparse.ArgumentParser(prog="gputaskman", description="What's inside your GPU: per-process VRAM, engines, and LLM weights/KV-cache breakdown.",
                                  epilog="gputaskman diff BEFORE.json AFTER.json compares two --json snapshots; "
                                         "gputaskman record -o FILE appends one --json snapshot per interval to FILE; "
                                         "gputaskman summary FILE summarizes a record file; "
-                                        "gputaskman replay FILE plays a recording back offline.")
+                                        "gputaskman replay FILE plays a recording back offline; "
+                                        "gputaskman compare BASELINE.jsonl CANDIDATE.jsonl compares two recordings offline.")
     ap.add_argument("--once", action="store_true", help="print one snapshot and exit (no TUI)")
     ap.add_argument("--json", action="store_true", help="print one JSON snapshot and exit (implies --once)")
     ap.add_argument("--gpu", type=int, help="show only this GPU (TUI default: all; one-shot default: 0)")

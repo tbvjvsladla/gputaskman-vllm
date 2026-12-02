@@ -56,7 +56,7 @@ these rules:
 cli.py ──► Collector.sample()  (collector.py)
             ├─ adapters        dxgi.py (Windows; tcc.py adds NVIDIA TCC GPUs that DXGI omits) / linux.enumerate_adapters / macos.enumerate_adapters
             ├─ counters        pdh.py GpuCounters (Windows PDH) / tcc.py TccCounters (NVML, TCC GPUs on Windows) /
-            │                  linux.py LinuxCounters (NVML, + drm.py for amdgpu and Intel) /
+            │                  linux.py LinuxCounters (NVML, + drm.py for amdgpu, Intel, Mali) /
             │                  macos.py MacCounters (IOKit Metal clients + footprint poller: dirty and swapped graphics bytes)
             ├─ device metrics  nvml.py; drm.py read_device (AMD and Intel, Linux) (macOS: MacCounters.device from IOKit)
             ├─ WSL host        wslhost.py: HostStream (powershell PDH via interop), ContextTracker
@@ -69,6 +69,7 @@ cli.py ──► HostSampler.sample()  (host.py: system RAM/CPU, OS-reported; sa
 cli.py diff ──► diff.py: compares two saved --json snapshots (no collection)
 cli.py record ──► record.py: appends one --json snapshot per interval (Collector, or LiveCollectors on Windows, sampled as the TUI does)
 cli.py summary ──► summary.py: averages and peaks of a saved record file, per run (no collection)
+cli.py compare ──► compare.py: compares two recorded runs, or two runs in one file (no collection)
 cli.py replay ──► replay.py: plays a record JSONL file offline (no collection)
 ```
 
@@ -95,7 +96,8 @@ identify everything immediately; the TUI spreads scans across refreshes.
 | Change WSL matching | `wslhost.py` `ContextTracker` | Keep `tests/test_wslhost.py` replays passing; they are measured sequences |
 | Change TCC support | `tcc.py`, the win32 `enumerate_adapters` wrapper in `collector.py` | NVML only, never a PDH query (Windows publishes no counters for a TCC GPU). NVML is asked once per process; TCC GPUs are paired to DXGI only when the domainless address is unambiguous (PCI domain 0), while the full domain stays in TCC identity and its synthetic LUID. Append after listed adapters so no existing GPU index moves. A process whose memory NVML hides is `n/a` with `attributed` unknown, never 0. No model breakdown (it needs the shared counter). `--list-gpus` distinguishes a successful empty probe from a failed/incomplete probe. Keep `tests/test_tcc.py` passing; mocks do not validate TCC hardware |
 | Change recording | `record.py`, `cli.py` `record_main` | Every line must equal the `--json` object (`report.to_json_dict`, which `dump()` also uses), so unknown stays `null` and nothing is added or summed. Append only, one compact line per sample, flushed as it is written: Ctrl+C or a kill keeps every finished sample, and an interrupted sample writes nothing. Sample the way the TUI does (budgeted scanning, `LiveCollectors` on Windows so a GPU disable/re-enable is recorded as unavailable with a reason); never add a probe, `scan_budget=None`, or `psutil.open_files()` |
-| Change record summaries | `summary.py` | Reads a saved record file only. Readings are shown as recorded (never capped); `null` is skipped, never 0, and a metric with no readings is omitted. Process VRAM peaks use measured `vram_bytes` only (same `(host, name)` summed within a sample). Recorded `graphics_swapped_bytes` has its own peak, summed the same way and never added to the VRAM peak. The list is ordered by the larger of the two peaks. The text column is omitted when a run has no such readings. Unparseable lines are skipped and counted. Runs split at a GPU/backend change, a backwards `taken`, or a gap longer than `RUN_GAP_FACTOR` times the median interval or `RUN_GAP_MIN` seconds, whichever is longer |
+| Change record summaries | `summary.py` | Reads a saved record file only. Readings are shown as recorded (never capped); `null` is skipped, never 0, and a metric with no readings is omitted. Process VRAM peaks use measured `vram_bytes` only (same `(host, name)` summed within a sample). Recorded `graphics_swapped_bytes` has its own peak, summed the same way and never added to the VRAM peak. The list is ordered by the larger of the two peaks. The text column is omitted when a run has no such readings. The VRAM used peak also records `peak_at`, the earliest sample's `taken` at that reading; the time is not added to the bytes. Unparseable lines are skipped and counted. Runs split at a GPU/backend change, a backwards `taken`, or a gap longer than `RUN_GAP_FACTOR` times the median interval or `RUN_GAP_MIN` seconds, whichever is longer |
+| Change recording comparison | `compare.py`, `cli.py` `compare_main` | Offline: read `record` files only, never sample the GPU. One run from each file; run numbers are 1-based, and a file with one run is selected itself. Several runs and no selector lists the runs and the flag that selects one. Device peak and sample-average use recorded `vram_used` (`null` skipped, a measured 0 kept). With `--vram-above-gib`, seconds strictly above that threshold are charged to the earlier sample of each forward interval whose two ends both have a finite `taken` and `vram_used`; a missing reading is a break and is not bridged, the last sample adds no time, and no usable interval leaves the estimate null while coverage is 0. Process groups use `summary`'s `(host, name)` peaks of measured `vram_bytes` only. A group on one side has no delta. Adapter checks are `diff`'s: a conflict refuses, a weak match warns. An increase still exits 0 |
 | Change replay | `replay.py`, `cli.py` `replay_main` | Offline: read a `record` file only, never sample the GPU. `Playback` is tested without a terminal. Use `taken` when it is strictly increasing; otherwise 1s per snapshot, labeled as not recorded time. A trailing incomplete line is skipped; any other malformed line is skipped and reported. `p` pauses on the earliest frame in the current summary run with the highest recorded `vram_used`; a run with no finite reading stays put |
 
 ## Verify
@@ -156,9 +158,9 @@ RTX 3060 Ti, macOS 26.3.1 on an M4 Mac mini (Metal; own-user processes, not run 
 bare-metal Linux with an amdgpu Radeon RX 9070-series card plus a Radeon 610M (DRM path), and
 bare-metal Linux on a laptop with an RTX 4050 Laptop GPU plus an AMD Phoenix iGPU (NVML and DRM side by side).
 Intel i915 (an Arc A770 with resizable BAR plus a UHD 730) was validated by a contributor, not repeated by
-the maintainer.
-Not yet validated on hardware: systems with two discrete GPUs, multi-GPU on Windows, NVIDIA TCC-mode GPUs
-(run `gputaskman --list-gpus` and `gputaskman --once --gpu N`, then compare device and per-process VRAM
-with `nvidia-smi`; the code path was exercised against a WDDM GPU only), Intel `xe` and Arc cards
-without resizable BAR, and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
+the maintainer. So was an NVIDIA P102-100 in TCC mode on Windows (detection, telemetry, and per-process
+VRAM matching `nvidia-smi`), and Windows 10 22H2 with an RTX 2080 SUPER (WDDM; a fixed 1 GiB D3D12
+allocation moved the adapter counter, `nvidia-smi`, and its own process row by that amount).
+Not yet validated on hardware: systems with two discrete GPUs, multi-GPU on Windows, Intel `xe` and Arc cards
+without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
 README.
