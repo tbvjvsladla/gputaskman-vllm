@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -21,7 +22,7 @@ from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDO
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
 from .grace import C2CTopology, NumaCache, NumaResidency, NumaScan, read_residency
-from .llm import (SIDE_KINDS, ServerInfo, VllmInitProfile, parse_vllm_docker_logs, parse_vllm_init_log, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled,
+from .llm import (SIDE_KINDS, ServerInfo, VllmInitProfile, docker_container_id, parse_vllm_docker_logs, parse_vllm_init_log, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled,
                   under_vram_pressure)
 from .vllm_endpoints import EndpointReading
 from . import nvml as nvml_mod
@@ -301,6 +302,21 @@ def _llm_wanted(row, separate_vram: bool, config: AppConfig | None = None) -> bo
         return True
     need = {"dedicated", "shared"} if separate_vram else {"dedicated"}
     return need <= row.gpu.available
+
+
+# The container a cgroup path belongs to: systemd's docker-<id>.scope or cgroupfs' /docker/<id>.
+_CGROUP_CONTAINER = re.compile(r"(?:docker-([0-9a-f]{64})\.scope|/docker/([0-9a-f]{64}))")
+
+
+def _pid_container(pid: int) -> str | None:
+    """The docker container ID in this local PID's cgroup, "" when it is in none, None when unreadable."""
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    found = _CGROUP_CONTAINER.findall(text)
+    return (found[-1][0] or found[-1][1]) if found else ""
 
 
 class Collector:
@@ -849,6 +865,7 @@ class Collector:
                                          (d.name.lower().startswith("ollama") and "runner" in d.cmdline)):
                 ollama_runners.append(row)
         matched_config_ids: set[int] = set()
+        matched_pids: set[int] = set()  # local PIDs already shown as a configured server's own row
         saw_local_vllm = False
         if self.c2c is not None:
             self._scan_numa(local_rows, deep_pids, self.c2c, snap.taken, deadline)
@@ -942,6 +959,7 @@ class Collector:
                         row.detail = ProcDetail(row.pid, row.name, create_time=row.detail.create_time)
                         continue
                     matched_config_ids.add(id(matched_ep))
+                    matched_pids.add(row.pid)
                 init_profile = self._resolve_vllm_init_profile(row, matched_ep, hints)
             row.llm = build_view(row.detail, held, row.gpu.shared if snap.shared_is_spill else 0,
                                  own or host, log, host=host if own else None,
@@ -971,7 +989,7 @@ class Collector:
                                      "API key; parent server details are skipped.")
 
         if self.config is not None and self.config.vllm.endpoints:
-            self._append_unmatched_config_vllm_rows(snap, matched_config_ids, saw_local_vllm)
+            self._append_unmatched_config_vllm_rows(snap, matched_config_ids, saw_local_vllm, matched_pids)
 
         self.inspector.prune(set(procs))
         return snap
@@ -981,6 +999,7 @@ class Collector:
         snap: Snapshot,
         matched_config_ids: set[int],
         saw_local_vllm: bool,
+        matched_pids: set[int],
     ) -> None:
         """Synthesize read-only config endpoint rows (Docker/Sidecar/Remote) when no local PID matched."""
         from urllib.parse import urlsplit
@@ -988,6 +1007,10 @@ class Collector:
         cfg = self.config
         if cfg is None or not cfg.vllm.endpoints:
             return
+        container_ids = [docker_container_id(ep.docker_container) if ep.docker_container else None
+                         for ep in cfg.vllm.endpoints]
+        candidates = [r for r in snap.procs if not r.host and r.pid not in matched_pids]
+        pid_containers = ({r.pid: _pid_container(r.pid) for r in candidates} if any(container_ids) else {})
         for idx, ep in enumerate(cfg.vllm.endpoints):
             if id(ep) in matched_config_ids:
                 continue
@@ -1029,14 +1052,27 @@ class Collector:
                                  "falling back to init log / NVML data if available.")
             ep_label = ep.name or urlsplit(ep.url).netloc or f"vllm-{idx + 1}"
             detail = ProcDetail(pid=idx + 1, name=ep_label, runtimes=["vLLM"])
+            members: list[ProcRow] = []
+            container_id = container_ids[idx]
+            # One unreadable cgroup could hide a member, and a shared container cannot be split.
+            if (container_id and container_ids.count(container_id) == 1
+                    and None not in pid_containers.values()):
+                members = [r for r in candidates if pid_containers[r.pid] == container_id]
+            if any(not r.gpu.attributed or "dedicated" not in r.gpu.available or r.gpu.inferred_by
+                   for r in members):
+                members = []
+            pids = sorted(r.pid for r in members)
+            if pids:
+                notes.append(f"VRAM is the sum of measured PIDs {', '.join(map(str, pids))}, whose cgroups are "
+                             f"container {ep.docker_container}. Totals already count them in their own rows.")
             view = build_view(
                 detail,
-                0,
+                sum(r.gpu.dedicated for r in members),
                 0,
                 srv,
                 None,
                 host=None,
-                attributed=False,
+                attributed=bool(members),
                 server_source="config",
                 vllm_init_profile=init_profile,
                 vllm_endpoint_url=ep.url,
@@ -1044,10 +1080,11 @@ class Collector:
                 gpu_id=f"gpu:{self.gpu_index}",
                 device_vram_used=snap.vram_used,
                 device_vram_total=snap.vram_total,
-                vram_measured=False,
+                vram_measured=bool(members),
                 sample_time=snap.taken,
                 vllm_notes=notes,
             )
+            view.vllm_breakdown.container_pids = pids
             for note in notes:
                 if note not in view.notes:
                     view.notes.append(note)

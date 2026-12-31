@@ -8,7 +8,8 @@ import os
 
 from .collector import ProcRow, Snapshot
 from .llm import (LOG_HISTORY_LABEL, VllmMemoryBreakdown, gb, log_buffer_text, offload_dict, offload_text,
-                  server_gauge_text, vllm_rate_text)
+                  server_gauge_text, vllm_rate_text,
+                  vllm_partial_text, vllm_stage_text)
 from .nvml import format_metric
 from .pdh import ProcGpu
 from .procinfo import VLLM_PIPELINE_NOTE
@@ -209,6 +210,15 @@ def numa_line(s: Snapshot, row: ProcRow) -> str:
     return line
 
 
+def row_vram_label(p: ProcRow) -> str:
+    """The VRAM table cell. A configured server's row shows its container's measured sum marked "Σ": the
+    same bytes are already in those processes' rows, so the row itself holds none and totals skip it."""
+    bd = p.llm.vllm_breakdown if p.llm else None
+    if p.origin == "config" and bd and bd.container_pids and bd.total_vram_used_bytes is not None:
+        return "Σ " + gb(bd.total_vram_used_bytes)
+    return vram_label(p.gpu)
+
+
 def _server_dict(server) -> dict:
     """ServerInfo as JSON, without internal fields marked json=False (such as rate baselines)."""
     out = dataclasses.asdict(server)
@@ -263,7 +273,8 @@ def _vllm_breakdown_text(bd: VllmMemoryBreakdown, seen_notes: set[str]) -> list[
 
     if bd.weights_bytes is not None:
         w_tag = "[Init profile, STALE]" if bd.stale else "[Init profile]"
-        lines.append(f"     Weights: {gb(bd.weights_bytes)}  {w_tag}")
+        lines.append(f"     Weights: {gb(bd.weights_bytes)}  {w_tag}"
+                     f"{vllm_partial_text(bd.weights_stages_reported, bd.stages_total)}")
     else:
         lines.append("     Weights: N/A  [init log unavailable]")
 
@@ -292,7 +303,8 @@ def _vllm_breakdown_text(bd: VllmMemoryBreakdown, seen_notes: set[str]) -> list[
             kv_tag = "[Engine config]"
         else:
             kv_tag = f"[{bd.measurement_confidence.get('kv_allocated_bytes', 'init_profile')}]"
-        lines.append(f"     KV Cache Allocated: {gb(bd.kv_allocated_bytes)}  {kv_tag}")
+        lines.append(f"     KV Cache Allocated: {gb(bd.kv_allocated_bytes)}  {kv_tag}"
+                     f"{vllm_partial_text(bd.kv_stages_reported, bd.stages_total)}")
     else:
         lines.append("     KV Cache Allocated: N/A  [init log / engine config unavailable]")
 
@@ -302,6 +314,8 @@ def _vllm_breakdown_text(bd: VllmMemoryBreakdown, seen_notes: set[str]) -> list[
     elif bd.kv_pool_usage_ratio is not None:
         lines.append(f"     KV Pool Occupied: N/A ({bd.kv_pool_usage_ratio * 100:.1f}% of unknown pool)  "
                      "[metrics ratio only]")
+    elif bd.stages:
+        lines.append("     KV Pool Occupied: N/A  [a stage's KV allocation or usage is unknown]")
     else:
         lines.append("     KV Pool Occupied: N/A  [metrics unavailable]")
 
@@ -323,6 +337,7 @@ def _vllm_breakdown_text(bd: VllmMemoryBreakdown, seen_notes: set[str]) -> list[
     run_s = str(bd.running_requests) if bd.running_requests is not None else "N/A"
     wait_s = str(bd.waiting_requests) if bd.waiting_requests is not None else "N/A"
     lines.append(f"     Running / Waiting: {run_s} / {wait_s}")
+    lines.extend(f"     {vllm_stage_text(stage)}" for stage in bd.stages)
 
     meta_parts: list[str] = []
     if bd.kv_num_gpu_blocks is not None:
@@ -577,7 +592,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             paged = "N/A" if not p.gpu.attributed or p.gpu.graphics_swapped is None else gb(p.gpu.graphics_swapped)
         pid = p.pid_label
         pct = f"{p.gpu.gpu_pct:.0f}" if has_engine_counters(s, p) else "n/a"
-        out.append(f"{pid:>{w}}  {p.name[:24]:<24} {p.kind:<10} {p.runtime[:24]:<24} {vram_label(p.gpu):>9} {shared:>8} "
+        out.append(f"{pid:>{w}}  {p.name[:24]:<24} {p.kind:<10} {p.runtime[:24]:<24} {row_vram_label(p):>9} {shared:>8} "
                    f"{paged:>8} {pct:>5}  {p.inside}")
         if line := numa_line(s, p):
             out.append(" " * (w + 2) + line)

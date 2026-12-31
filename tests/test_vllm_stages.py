@@ -15,13 +15,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from textual.widgets import DataTable, Static
+
 from gputaskman import llm
+from gputaskman.app import GpuTaskManager
 from gputaskman.collector import Collector
 from gputaskman.config import AppConfig, VllmConfig, VllmEndpointConfig
 from gputaskman.llm import ServerProber, parse_vllm_init_log
 from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail, ProcInspector, VllmRole, classify
-from gputaskman.report import to_dict
+from gputaskman.report import to_dict, to_text
 
 MiB = 1 << 20
 GiB = 1 << 30
@@ -323,6 +326,43 @@ class C4ContainerVramTests(unittest.TestCase):
         _, data = sample(servers, self.PROCS, self.CGROUPS)
         self.assert_unknown(data)
         self.assert_unknown(data, "again")
+
+
+class StageDisplayTests(unittest.IsolatedAsyncioTestCase):
+    STAGE0 = "Stage 0 replica 0: weights 4.13 GB · KV 1.59 GB · KV usage 2.4% · running/waiting 1/0"
+    STAGE1 = "Stage 1 replica 0: weights 225 MB · KV N/A · KV usage 0.0% · running/waiting 0/1"
+
+    def snapshot(self):
+        return sample([Server("tts", TTS_ID)], C4ContainerVramTests.PROCS[:2], {100: TTS_ID, 101: TTS_ID})[0]
+
+    def test_text_report_marks_the_sum_and_shows_each_stage(self):
+        text = to_text(self.snapshot())
+        row = next(line for line in text.splitlines() if line.lstrip().startswith("C:1 "))
+        self.assertIn("Σ 6.80 GB", row)
+        self.assertIn("(1 of 2 stages reported)", text)
+        self.assertIn(self.STAGE0, text)
+        self.assertIn(self.STAGE1, text)
+
+    def test_text_report_says_why_occupancy_is_unknown(self):
+        snap, _ = sample([Server("tts", TTS_ID, metrics_text=metrics(usage1="0.5"))])
+        text = to_text(snap)
+        self.assertIn("KV Pool Occupied: N/A  [a stage's KV allocation or usage is unknown]", text)
+
+    async def test_table_and_inspector(self):
+        snap = self.snapshot()
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "c1"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                table = app.query_one("#procs", DataTable)
+                self.assertEqual(table.get_cell("c1", "VRAM").plain, "Σ 6.80 GB")
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+                self.assertIn("(1 of 2 stages reported)", text)
+                self.assertIn(self.STAGE0, text)
+                self.assertIn(self.STAGE1, text)
 
 
 if __name__ == "__main__":

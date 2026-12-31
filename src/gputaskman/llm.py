@@ -286,10 +286,29 @@ _VLLM_INIT_BYTES_RX = re.compile(
     re.I,
 )
 
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+# vLLM-Omni runs one engine core per (stage, replica) and prefixes its log lines with it.
+_VLLM_STAGE_PREFIX = re.compile(r"\(StageEngineCoreProc_stage(\d+)_replica(\d+)(?:_DP\d+)?\s+pid=\d+\)")
+_VLLM_STAGE_BANNER_BYTES = re.compile(rb"StageEngineCoreProc_stage[^\n]*Initializing ")
+
 _vllm_log_cache: dict[tuple[str, float], tuple[tuple[int, int, int], VllmInitProfile | None]] = {}
 _vllm_docker_log_cache: dict[tuple[str, float], tuple[str | None, float, VllmInitProfile | None]] = {}
 _VLLM_DOCKER_CHECK_TTL = 5.0
 _VLLM_DOCKER_FAIL_TTL = 10.0
+_docker_id_cache: dict[str, tuple[float, str | None]] = {}
+_DOCKER_ID = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass
+class VllmStageProfile:
+    """What one stage engine (stage, replica) reported in its startup log. None is unreported, not 0."""
+
+    stage: int
+    replica: int
+    weights_bytes: int | None = None
+    kv_allocated_bytes: int | None = None
+    activation_peak_bytes: int | None = None
+    cuda_graph_bytes: int | None = None
 
 
 @dataclass
@@ -310,6 +329,8 @@ class VllmInitProfile:
     file_mtime: float | None = None
     stale: bool = False
     stale_reason: str | None = None
+    # One entry per stage engine of a multi-stage server; empty for logs without stage prefixes.
+    stages: list[VllmStageProfile] = field(default_factory=list)
 
 
 def _parse_bytes_match(match: re.Match[str] | None) -> int | None:
@@ -368,7 +389,7 @@ def _parse_vllm_timestamp(raw: object) -> tuple[str | None, float | None]:
 
 
 def _decode_vllm_log_line(raw_line: str) -> tuple[str, str | None, float | None]:
-    stripped = raw_line.strip()
+    stripped = _ANSI_SGR.sub("", raw_line).strip()
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
             obj = json.loads(stripped)
@@ -484,7 +505,7 @@ def parse_vllm_init_log(path: str, process_start: float = 0.0) -> VllmInitProfil
                             delta_start = back + nl + 1 if nl >= 0 else back
                     f.seek(delta_start)
                     delta = f.read(file_size - delta_start)
-                    if not _VLLM_INIT_BYTES_RX.search(delta):
+                    if not (_VLLM_INIT_BYTES_RX.search(delta) or _VLLM_STAGE_BANNER_BYTES.search(delta)):
                         stale, stale_reason = _vllm_profile_staleness(
                             prev_profile.timestamp_epoch,
                             st.st_mtime,
@@ -536,25 +557,38 @@ def _parse_vllm_init_lines(
             "timestamp": None,
             "timestamp_epoch": None,
             "has_metric": False,
+            "saw_banner": False,
             "saw_model_load": False,
             "server_started": False,
         }
 
-    block = _empty_block()
+    # Keyed by (stage, replica); None collects the lines without a stage prefix.
+    blocks: dict[tuple[int, int] | None, dict] = {None: _empty_block()}
+    last_timestamp: str | None = None
+    last_timestamp_epoch: float | None = None
 
     for raw_line in lines:
         if not raw_line.strip():
             continue
         text, ts_str, ts_epoch = _decode_vllm_log_line(raw_line)
 
+        prefix = _VLLM_STAGE_PREFIX.search(text)
+        unit = (int(prefix[1]), int(prefix[2])) if prefix else None
+
         if _VLLM_PRE_INIT_BANNER.search(text):
-            if block["has_metric"]:
-                block = _empty_block()
+            if unit is None:
+                if blocks[None]["has_metric"]:
+                    blocks[None] = _empty_block()
+                continue
+            # A stage initializing again means the server restarted: every stage of the old run is gone.
+            if unit in blocks and blocks[unit]["saw_banner"]:
+                blocks = {None: _empty_block()}
+            blocks.setdefault(unit, _empty_block())["saw_banner"] = True
             continue
 
         if _VLLM_START_SERVER_BANNER.search(text):
-            if block["has_metric"]:
-                block["server_started"] = True
+            if unit is None and blocks[None]["has_metric"]:
+                blocks[None]["server_started"] = True
             continue
 
         w_load = _parse_bytes_match(_VLLM_WEIGHTS_RX.search(text))
@@ -581,8 +615,11 @@ def _parse_vllm_init_lines(
             continue
 
         # A new metric after "Starting vLLM..." or a repeated "Model loading took" starts a new run block.
+        block = blocks.setdefault(unit, _empty_block())
         if block["server_started"] or (w_load is not None and block["saw_model_load"]):
-            block = _empty_block()
+            if unit is not None:
+                blocks = {None: _empty_block()}
+            block = blocks[unit] = _empty_block()
 
         if w_load is not None:
             block["weights_bytes"] = w_load
@@ -614,43 +651,93 @@ def _parse_vllm_init_lines(
 
         block["has_metric"] = True
         if ts_str is not None:
-            block["timestamp"] = ts_str
+            block["timestamp"] = last_timestamp = ts_str
         if ts_epoch is not None:
-            block["timestamp_epoch"] = ts_epoch
+            block["timestamp_epoch"] = last_timestamp_epoch = ts_epoch
 
-    if not block["has_metric"]:
+    unprefixed = blocks.pop(None)
+    units = sorted(blocks)
+    reporting = [blocks[unit] for unit in units] if units else [unprefixed]
+    if not any(block["has_metric"] for block in reporting):
         return None
 
-    tp = block["torch_peak_increase_bytes"]
-    nt = block["non_torch_increase_bytes"]
-    info_pa = block["info_peak_activation_bytes"]
-    if tp is not None:
-        act_peak: int | None = tp + (nt or 0)
-    elif info_pa is not None:
-        act_peak = info_pa
-    elif nt is not None:
-        act_peak = nt
+    stages = [
+        VllmStageProfile(
+            stage=stage,
+            replica=replica,
+            weights_bytes=blocks[stage, replica]["weights_bytes"],
+            kv_allocated_bytes=blocks[stage, replica]["kv_allocated_bytes"],
+            activation_peak_bytes=_block_activation_peak(blocks[stage, replica]),
+            cuda_graph_bytes=blocks[stage, replica]["cuda_graph_bytes"],
+        )
+        for stage, replica in units
+    ]
+    if len(reporting) == 1:
+        block = reporting[0]
+        values = {name: block[name] for name in (
+            "weights_bytes", "kv_allocated_bytes", "kv_cache_size_tokens", "torch_peak_increase_bytes",
+            "non_torch_increase_bytes", "cuda_graph_bytes", "num_gpu_blocks")}
+        values["activation_peak_bytes"] = _block_activation_peak(block)
+        timestamp, timestamp_epoch = block["timestamp"], block["timestamp_epoch"]
     else:
-        act_peak = None
+        # Bytes add up over the stages that reported them; token and block counts are per engine.
+        values = {name: _sum_reported(getattr(stage, name) for stage in stages) for name in (
+            "weights_bytes", "kv_allocated_bytes", "activation_peak_bytes", "cuda_graph_bytes")}
+        timestamp, timestamp_epoch = last_timestamp, last_timestamp_epoch
 
-    stale, stale_reason = _vllm_profile_staleness(block["timestamp_epoch"], file_mtime, process_start)
+    stale, stale_reason = _vllm_profile_staleness(timestamp_epoch, file_mtime, process_start)
 
     return VllmInitProfile(
         path=path,
-        weights_bytes=block["weights_bytes"],
-        kv_allocated_bytes=block["kv_allocated_bytes"],
-        kv_cache_size_tokens=block["kv_cache_size_tokens"],
-        torch_peak_increase_bytes=tp,
-        non_torch_increase_bytes=nt,
-        activation_peak_bytes=act_peak,
-        cuda_graph_bytes=block["cuda_graph_bytes"],
-        num_gpu_blocks=block["num_gpu_blocks"],
-        timestamp=block["timestamp"],
-        timestamp_epoch=block["timestamp_epoch"],
+        **values,
+        timestamp=timestamp,
+        timestamp_epoch=timestamp_epoch,
         file_mtime=file_mtime,
         stale=stale,
         stale_reason=stale_reason,
+        stages=stages,
     )
+
+
+def _block_activation_peak(block: dict) -> int | None:
+    torch_peak = block["torch_peak_increase_bytes"]
+    non_torch = block["non_torch_increase_bytes"]
+    if torch_peak is not None:
+        return torch_peak + (non_torch or 0)
+    if block["info_peak_activation_bytes"] is not None:
+        return block["info_peak_activation_bytes"]
+    return non_torch
+
+
+def _sum_reported(values) -> int | None:
+    """Sum of the values that are known, or None when none is."""
+    known = [value for value in values if value is not None]
+    return sum(known) if known else None
+
+
+def docker_container_id(container: str) -> str | None:
+    """The full ID of a running or stopped container, or None when docker cannot confirm it (cached briefly)."""
+    name = (container or "").strip()
+    if not name or any(ch.isspace() for ch in name):
+        return None
+    now = time.monotonic()
+    cached = _docker_id_cache.get(name)
+    if cached is not None:
+        checked_at, container_id = cached
+        if now - checked_at < (_VLLM_DOCKER_FAIL_TTL if container_id is None else _VLLM_DOCKER_CHECK_TTL):
+            return container_id
+    container_id = None
+    try:
+        inspected = subprocess.run(["docker", "inspect", "--format", "{{.Id}}", name],
+                                   capture_output=True, text=True, timeout=2.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        inspected = None
+    if inspected is not None and inspected.returncode == 0:
+        value = inspected.stdout.strip()
+        if _DOCKER_ID.fullmatch(value):
+            container_id = value
+    _docker_id_cache[name] = (now, container_id)
+    return container_id
 
 
 def parse_vllm_docker_logs(
@@ -825,6 +912,17 @@ def _get(url: str, timeout: float = 0.5, key: str | None = None):
 
 
 @dataclass
+class VllmStageGauges:
+    """One stage engine's /metrics gauges on a multi-stage server."""
+
+    stage: int
+    replica: int
+    requests_running: int | None = None
+    requests_waiting: int | None = None
+    kv_cache_usage: float | None = None
+
+
+@dataclass
 class ServerInfo:
     kind: str  # llama-server | ollama | lmstudio | vllm | foundry-local
     url: str
@@ -844,6 +942,8 @@ class ServerInfo:
     sleeping: bool | None = None
     # llama-server only: endpoints left out so polling doesn't wake the model or hold off its sleep. Kept out of JSON.
     skipped: tuple[str, ...] = field(default=(), metadata={"json": False})
+    # vLLM only: per-stage gauges of a server with two or more stage engines. Reported through the breakdown.
+    stages: list[VllmStageGauges] = field(default_factory=list, metadata={"json": False})
     # vLLM only: last token-counter reading, the baseline for the next probe's rates. Kept out of JSON.
     token_sample: TokenSample | None = field(default=None, repr=False, compare=False, metadata={"json": False})
     probed_at: float | None = field(default=None, repr=False, compare=False, metadata={"json": False})
@@ -931,18 +1031,27 @@ def _vllm_model_matches(
     return False
 
 
+def _metric_value(raw: str) -> float | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _vllm_series(text: str, model_ids: list[str],
                  wanted, extra_model_ids: list[str] | tuple[str, ...] | None = None
-                 ) -> tuple[tuple[str, str], dict[str, list[float | None]]] | None:
-    """((engine, model_name), samples) for the wanted metric names, or None when identity can't be verified.
+                 ) -> tuple[str, dict[tuple[str | None, int | None, int], dict[str, list[float | None]]]] | None:
+    """(model_name, {(engine, stage, replica): samples}) for the wanted metric names, or None when unverifiable.
 
-    Every wanted sample must carry the same non-empty engine and model_name labels. vLLM labels metrics with
-    its first --served-model-name (or, in newer releases, the local HF snapshot path), so that one label must
-    match the advertised /v1/models IDs via _vllm_model_matches. Unparseable or non-finite values are kept as
-    None so callers can reject them individually.
+    Every wanted sample must carry a model_name label and an engine or stage label. vLLM labels metrics with
+    its first --served-model-name (or, in newer releases, the local HF snapshot path), so the one shared
+    model_name must match the advertised /v1/models IDs via _vllm_model_matches. Two or more identities are
+    accepted only as the stage engines of one server (all carry a stage label). Unparseable or non-finite
+    values are kept as None so callers can reject them individually.
     """
-    samples: dict[str, list[float | None]] = {}
-    identities = set()
+    units: dict[tuple[str | None, int | None, int], dict[str, list[float | None]]] = {}
+    model_names = set()
     for line in text.splitlines():
         if not line.startswith("vllm:"):
             continue
@@ -950,41 +1059,97 @@ def _vllm_series(text: str, model_ids: list[str],
         if not m or m[1] not in wanted:
             continue
         labels = _prom_labels(m[2] or "")
-        if labels is None or not labels.get("engine") or not labels.get("model_name"):
+        if labels is None or not labels.get("model_name"):
             return None
-        identities.add((labels["engine"], labels["model_name"]))
-        try:
-            value = float(m[3])
-        except ValueError:
-            value = None
-        samples.setdefault(m[1], []).append(value if value is not None and math.isfinite(value) else None)
-    if len(identities) != 1 or not _vllm_model_matches(next(iter(identities))[1], model_ids, extra_model_ids):
+        engine, stage, replica = labels.get("engine") or None, labels.get("stage"), labels.get("replica") or "0"
+        if (engine is None and not stage) or (stage and not (stage.isdecimal() and replica.isdecimal())):
+            return None
+        unit = (engine, int(stage) if stage else None, int(replica) if stage else 0)
+        model_names.add(labels["model_name"])
+        units.setdefault(unit, {}).setdefault(m[1], []).append(_metric_value(m[3]))
+    if len(model_names) != 1 or (len(units) > 1 and any(stage is None for _, stage, _ in units)):
         return None
-    return next(iter(identities)), samples
+    model_name = model_names.pop()
+    if not _vllm_model_matches(model_name, model_ids, extra_model_ids):
+        return None
+    return model_name, units
+
+
+def _vllm_stage_count(units) -> int:
+    return len({(stage, replica) for _, stage, replica in units if stage is not None})
+
+
+def _vllm_pipeline_samples(text: str, wanted) -> dict[str, list[float | None]]:
+    """Samples of vLLM-Omni's whole-pipeline series. Their model_name is a path, so the caller must have
+    verified the server from the same response's vllm: samples."""
+    samples: dict[str, list[float | None]] = {}
+    for line in text.splitlines():
+        if not line.startswith("vllm_omni:"):
+            continue
+        m = _PROM_SAMPLE.fullmatch(line)
+        if m and m[1] in wanted:
+            samples.setdefault(m[1], []).append(_metric_value(m[3]))
+    return samples
+
+
+def _vllm_gauge(samples: dict[str, list[float | None]], metric: str, key: str) -> int | float | None:
+    """A single usable sample of one gauge; missing, duplicated or out-of-range is unknown."""
+    values = samples.get(metric, [])
+    value = values[0] if len(values) == 1 else None
+    if value is None:
+        return None
+    if key == "kv_cache_usage":
+        return value if 0 <= value <= 1 else None
+    return int(value) if value >= 0 and value.is_integer() else None
+
+
+def _vllm_stage_samples(units) -> dict[tuple[int, int], dict[str, list[float | None]]]:
+    """Samples per (stage, replica); engines sharing one stage replica make its gauges ambiguous."""
+    merged: dict[tuple[int, int], dict[str, list[float | None]]] = {}
+    for (_, stage, replica), samples in units.items():
+        for name, values in samples.items():
+            merged.setdefault((stage, replica), {}).setdefault(name, []).extend(values)
+    return merged
 
 
 def vllm_metrics(text: str, model_ids: list[str],
                  extra_model_ids: list[str] | tuple[str, ...] | None = None) -> dict[str, int | float | None]:
     """Three server-level gauges from vLLM's Prometheus text, or unknown for each.
 
-    Accepted only for exactly one engine and one advertised metric model identity (see _vllm_series).
+    Accepted only for one advertised metric model identity (see _vllm_series). With one engine they are that
+    engine's gauges. With several stage engines, request counts come from vLLM-Omni's pipeline series (one
+    request spans stages, so they are never summed) and KV usage has no server-wide gauge.
     A reported 0 stays 0; a missing, duplicated, malformed or out-of-range sample stays None.
     """
     out: dict[str, int | float | None] = dict.fromkeys(_VLLM_GAUGES.values())
     found = _vllm_series(text, model_ids, _VLLM_GAUGES, extra_model_ids=extra_model_ids)
     if found is None:
         return out
-    samples = found[1]
-    for metric, key in _VLLM_GAUGES.items():
-        values = samples.get(metric, [])
-        value = values[0] if len(values) == 1 else None
-        if value is None:
-            continue
-        if key == "kv_cache_usage":
-            out[key] = value if 0 <= value <= 1 else None
-        else:
-            out[key] = int(value) if value >= 0 and value.is_integer() else None
+    units = found[1]
+    if _vllm_stage_count(units) >= 2:
+        pipeline = {"vllm_omni:" + metric.removeprefix("vllm:"): key
+                    for metric, key in _VLLM_GAUGES.items() if key != "kv_cache_usage"}
+        samples = _vllm_pipeline_samples(text, pipeline)
+        for metric, key in pipeline.items():
+            out[key] = _vllm_gauge(samples, metric, key)
+    elif len(units) == 1:
+        samples = next(iter(units.values()))
+        for metric, key in _VLLM_GAUGES.items():
+            out[key] = _vllm_gauge(samples, metric, key)
     return out
+
+
+def vllm_stage_gauges(text: str, model_ids: list[str],
+                      extra_model_ids: list[str] | tuple[str, ...] | None = None) -> list[VllmStageGauges]:
+    """Gauges of each stage engine, only for a server with two or more of them."""
+    found = _vllm_series(text, model_ids, _VLLM_GAUGES, extra_model_ids=extra_model_ids)
+    if found is None or _vllm_stage_count(found[1]) < 2:
+        return []
+    return [
+        VllmStageGauges(stage, replica,
+                        **{key: _vllm_gauge(samples, metric, key) for metric, key in _VLLM_GAUGES.items()})
+        for (stage, replica), samples in sorted(_vllm_stage_samples(found[1]).items())
+    ]
 
 
 def _cfg_str(value: str | None) -> str | None:
@@ -1082,20 +1247,32 @@ VLLM_RATE_MAX_GAP = 60.0  # seconds; an older baseline is stale and gives no rat
 class TokenSample:
     """One vLLM token-counter reading, kept between probes to derive rates. Not serialized."""
     taken: float  # time.monotonic()
-    identity: tuple[str, str]  # (engine, model_name) labels
+    identity: tuple[str, str]  # (engine, stage unit or "pipeline", model_name)
     prompt: float | None
     generation: float | None
 
 
 def vllm_token_counters(text: str, model_ids: list[str], taken: float,
                         extra_model_ids: list[str] | tuple[str, ...] | None = None) -> TokenSample | None:
-    """Cumulative prompt/generation token counters for one verified engine and model, or None."""
+    """Cumulative prompt/generation token counters for one verified server and model, or None."""
     found = _vllm_series(text, model_ids, _VLLM_TOKENS, extra_model_ids=extra_model_ids)
     if found is None:
         return None
-    identity, samples = found
+    model_name, units = found
+    if _vllm_stage_count(units) >= 2:
+        names = ["vllm_omni:" + name.removeprefix("vllm:") for name in _VLLM_TOKENS]
+        samples = _vllm_pipeline_samples(text, names)
+        if not samples:
+            return None
+        identity = ("pipeline", model_name)
+    elif len(units) == 1:
+        names = _VLLM_TOKENS
+        (engine, stage, replica), samples = next(iter(units.items()))
+        identity = (engine or f"stage{stage}_replica{replica}", model_name)
+    else:
+        return None
     counts = []
-    for name in _VLLM_TOKENS:
+    for name in names:
         values = samples.get(name, [])
         value = values[0] if len(values) == 1 else None
         counts.append(value if value is not None and value >= 0 else None)
@@ -1303,11 +1480,12 @@ def read_vllm_metrics(server: ServerInfo, prev: ServerInfo | None, *,
     gauges = vllm_metrics(metrics, ids, extra_model_ids=extra_model_ids)
     for name, value in gauges.items():
         setattr(server, name, value)
+    server.stages = vllm_stage_gauges(metrics, ids, extra_model_ids=extra_model_ids)
     server.token_sample = vllm_token_counters(metrics, ids, time.monotonic(), extra_model_ids=extra_model_ids)
     if server.token_sample is not None:
         before = prev.token_sample if prev is not None and prev.kind == "vllm" else None
         server.prompt_tok_s, server.gen_tok_s = vllm_token_rates(before, server.token_sample)
-    if all(value is None for value in gauges.values()) and server.token_sample is None:
+    if all(value is None for value in gauges.values()) and server.token_sample is None and not server.stages:
         return "/metrics has no usable samples for a single advertised model and engine"
     return None
 
@@ -1929,6 +2107,37 @@ class Segment:
 
 
 @dataclass
+class VllmStageMemory:
+    """One stage engine of a multi-stage server. None is unknown, not 0."""
+
+    stage: int
+    replica: int
+    weights_bytes: int | None = None
+    kv_allocated_bytes: int | None = None
+    kv_pool_usage_ratio: float | None = None
+    kv_pool_occupied_bytes: int | None = None
+    running_requests: int | None = None
+    waiting_requests: int | None = None
+
+
+def vllm_stage_text(stage: VllmStageMemory) -> str:
+    def size(value):
+        return "N/A" if value is None else gb(value)
+
+    usage = "N/A" if stage.kv_pool_usage_ratio is None else f"{stage.kv_pool_usage_ratio * 100:.1f}%"
+    running, waiting = ("N/A" if v is None else str(v) for v in (stage.running_requests, stage.waiting_requests))
+    return (f"Stage {stage.stage} replica {stage.replica}: weights {size(stage.weights_bytes)} · "
+            f"KV {size(stage.kv_allocated_bytes)} · KV usage {usage} · running/waiting {running}/{waiting}")
+
+
+def vllm_partial_text(reported: int | None, total: int | None) -> str:
+    """Suffix for a server total that covers only some stages; empty when it covers all of them."""
+    if total is None or reported is None or reported in (0, total):
+        return ""
+    return f"  ({reported} of {total} stages reported)"
+
+
+@dataclass
 class VllmMemoryBreakdown:
     """Strategy B (NVML + vLLM /metrics + startup init log) structured GPU memory breakdown.
 
@@ -1969,6 +2178,55 @@ class VllmMemoryBreakdown:
     stale: bool = False
     stale_reason: str | None = None
     notes: list[str] = field(default_factory=list)
+    # Multi-stage servers only; a single engine leaves the list empty and the counts None.
+    stages: list[VllmStageMemory] = field(default_factory=list)
+    stages_total: int | None = None
+    weights_stages_reported: int | None = None
+    kv_stages_reported: int | None = None
+    # PIDs whose measured VRAM was summed for a configured server, each confirmed by its cgroup.
+    container_pids: list[int] = field(default_factory=list)
+
+
+def _build_vllm_stages(init_profile: VllmInitProfile | None, server: ServerInfo | None,
+                       stale: bool) -> list[VllmStageMemory]:
+    """Stages seen in the log or in /metrics; empty unless there are two or more."""
+    logged = {(s.stage, s.replica): s for s in init_profile.stages} if init_profile else {}
+    gauges = {(s.stage, s.replica): s for s in server.stages} if server else {}
+    units = sorted(logged.keys() | gauges.keys())
+    if len(units) < 2:
+        return []
+    stages = []
+    for unit in units:
+        log, gauge = logged.get(unit), gauges.get(unit)
+        allocated = log.kv_allocated_bytes if log else None
+        usage = gauge.kv_cache_usage if gauge else None
+        occupied = None
+        if allocated is not None and usage is not None and not stale:
+            occupied = max(0, min(allocated, round(allocated * usage)))
+        stages.append(VllmStageMemory(
+            *unit,
+            weights_bytes=log.weights_bytes if log else None,
+            kv_allocated_bytes=allocated,
+            kv_pool_usage_ratio=usage,
+            kv_pool_occupied_bytes=occupied,
+            running_requests=gauge.requests_running if gauge else None,
+            waiting_requests=gauge.requests_waiting if gauge else None,
+        ))
+    return stages
+
+
+def _vllm_stage_occupancy(stages: list[VllmStageMemory]) -> tuple[int | None, int]:
+    """(occupied KV bytes over all stages or None, allocation of the stages that reported one).
+
+    A stage without a known allocation counts only when its usage is 0; its usage is never applied to
+    another stage's allocation.
+    """
+    allocated = [s for s in stages if s.kv_allocated_bytes is not None]
+    total = sum(s.kv_allocated_bytes for s in allocated)
+    if (not total or any(s.kv_pool_occupied_bytes is None for s in allocated)
+            or any(s.kv_pool_usage_ratio != 0 for s in stages if s.kv_allocated_bytes is None)):
+        return None, total
+    return sum(s.kv_pool_occupied_bytes for s in allocated), total
 
 
 @dataclass
@@ -2119,9 +2377,13 @@ def _build_vllm_breakdown(
     extra_notes: list[str] | None,
 ) -> VllmMemoryBreakdown:
     vllm_server = server if server and server.kind == "vllm" else None
-    cache_cfg = vllm_server.cache_config if vllm_server else None
     stale = bool(init_profile and init_profile.stale)
     stale_reason = init_profile.stale_reason if stale and init_profile else None
+    stages = _build_vllm_stages(init_profile, vllm_server, stale)
+    # A cache_config_info sample describes one engine, never the whole multi-stage server.
+    cache_cfg = vllm_server.cache_config if vllm_server and not stages else None
+    # When /metrics shows only one of the logged stages, its gauges and rates are that stage's alone.
+    server_wide = vllm_server if vllm_server and (not stages or vllm_server.stages) else None
 
     nvml_ts = _iso_utc(sample_time)
     metrics_ts = _iso_utc(vllm_server.probed_at) if vllm_server else None
@@ -2189,20 +2451,30 @@ def _build_vllm_breakdown(
     else:
         _record("cuda_graph_bytes", "unavailable", None, "unavailable")
 
-    kv_ratio = vllm_server.kv_cache_usage if vllm_server else None
+    kv_alloc_stale = stale and kv_alloc_from_init
+    kv_occ: int | None = None
+    if stages:
+        kv_occ, known_allocation = _vllm_stage_occupancy(stages)
+        kv_ratio = None if kv_occ is None else kv_occ / known_allocation
+        ratio_source = "vllm:/metrics:per-stage kv_cache_usage_perc weighted by kv_allocated"
+        ratio_confidence = "derived"
+        occupied_source = "derived:sum(stage kv_allocated*kv_cache_usage_perc)"
+    else:
+        kv_ratio = vllm_server.kv_cache_usage if vllm_server else None
+        if kv_alloc is not None and kv_ratio is not None and not kv_alloc_stale:
+            kv_occ = max(0, min(kv_alloc, round(kv_alloc * kv_ratio)))
+        ratio_source, ratio_confidence = "vllm:/metrics:kv_cache_usage_perc", "measured"
+        occupied_source = "derived:kv_allocated*kv_cache_usage_perc"
     if kv_ratio is not None:
-        _record("kv_pool_usage_ratio", "vllm:/metrics:kv_cache_usage_perc", metrics_ts, "measured")
+        _record("kv_pool_usage_ratio", ratio_source, metrics_ts, ratio_confidence)
     else:
         _record("kv_pool_usage_ratio", "unavailable", None, "unavailable")
 
-    kv_alloc_stale = stale and kv_alloc_from_init
-    if kv_alloc is not None and kv_ratio is not None and not kv_alloc_stale:
-        kv_occ = max(0, min(kv_alloc, round(kv_alloc * kv_ratio)))
+    if kv_occ is not None:
         kv_avail = kv_alloc - kv_occ
-        _record("kv_pool_occupied_bytes", "derived:kv_allocated*kv_cache_usage_perc", metrics_ts, "derived")
+        _record("kv_pool_occupied_bytes", occupied_source, metrics_ts, "derived")
         _record("kv_pool_available_bytes", "derived:kv_allocated-kv_pool_occupied", metrics_ts, "derived")
     else:
-        kv_occ = None
         kv_avail = None
         _record("kv_pool_occupied_bytes", "unavailable", None, "unavailable")
         _record("kv_pool_available_bytes", "unavailable", None, "unavailable")
@@ -2275,16 +2547,20 @@ def _build_vllm_breakdown(
         total_vram_used_bytes=total_vram_used,
         device_vram_used_bytes=dev_used,
         total_vram_capacity_bytes=dev_cap,
-        running_requests=vllm_server.requests_running if vllm_server else None,
-        waiting_requests=vllm_server.requests_waiting if vllm_server else None,
-        prompt_tok_s=vllm_server.prompt_tok_s if vllm_server else None,
-        gen_tok_s=vllm_server.gen_tok_s if vllm_server else None,
+        running_requests=server_wide.requests_running if server_wide else None,
+        waiting_requests=server_wide.requests_waiting if server_wide else None,
+        prompt_tok_s=server_wide.prompt_tok_s if server_wide else None,
+        gen_tok_s=server_wide.gen_tok_s if server_wide else None,
         data_sources=data_sources,
         measurement_timestamps=measurement_timestamps,
         measurement_confidence=measurement_confidence,
         stale=stale,
         stale_reason=stale_reason,
         notes=notes,
+        stages=stages,
+        stages_total=len(stages) if stages else None,
+        weights_stages_reported=sum(s.weights_bytes is not None for s in stages) if stages else None,
+        kv_stages_reported=sum(s.kv_allocated_bytes is not None for s in stages) if stages else None,
     )
 
 
@@ -2326,8 +2602,35 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         flags, log_path = {}, None
     else:
         flags = parse_flags(d.cmdline)
+    breakdown = None
+    is_vllm = bool(
+        (server and server.kind == "vllm")
+        or d.vllm_role
+        or vllm_init_profile is not None
+        or vllm_endpoint_url is not None
+        or vllm_endpoint_name is not None
+    )
+    effective_vram_measured = attributed if vram_measured is None else bool(vram_measured)
+    if is_vllm:
+        breakdown = _build_vllm_breakdown(
+            d=d,
+            server=server,
+            server_source=(server_source or "process") if server else None,
+            init_profile=vllm_init_profile,
+            process_vram=vram,
+            vram_measured=effective_vram_measured,
+            gpu_id=gpu_id,
+            device_vram_used=device_vram_used,
+            device_vram_total=device_vram_total,
+            endpoint_url=vllm_endpoint_url,
+            endpoint_name=vllm_endpoint_name,
+            sample_time=sample_time if sample_time is not None else time.time(),
+            extra_notes=vllm_notes,
+        )
+        if breakdown.stages and server and server.kind == "vllm":
+            server = dataclasses.replace(server, kv_cache_usage=breakdown.kv_pool_usage_ratio)
     v = LlmView(flags=flags, server=server, host=host,
-                server_source=(server_source or "process") if server else None)
+                server_source=(server_source or "process") if server else None, vllm_breakdown=breakdown)
     if server and server.kind == "llama-server" and (note := sleep_note(server)):
         v.notes.append(note)
     if server and server.kind == "vllm":
@@ -2414,31 +2717,6 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.log = parse_load_log(log_path)
         v.log_source = log_path if v.log else None
 
-    is_vllm = bool(
-        (server and server.kind == "vllm")
-        or d.vllm_role
-        or vllm_init_profile is not None
-        or vllm_endpoint_url is not None
-        or vllm_endpoint_name is not None
-    )
-    effective_vram_measured = attributed if vram_measured is None else bool(vram_measured)
-    if is_vllm:
-        v.vllm_breakdown = _build_vllm_breakdown(
-            d=d,
-            server=server,
-            server_source=v.server_source,
-            init_profile=vllm_init_profile,
-            process_vram=vram,
-            vram_measured=effective_vram_measured,
-            gpu_id=gpu_id,
-            device_vram_used=device_vram_used,
-            device_vram_total=device_vram_total,
-            endpoint_url=vllm_endpoint_url,
-            endpoint_name=vllm_endpoint_name,
-            sample_time=sample_time if sample_time is not None else time.time(),
-            extra_notes=vllm_notes,
-        )
-
     main = next((g for g in v.models if g.kind == "LLM" and g.n_layers), None)  # only causal LLMs grow a KV cache
     if role is VllmRole.SERVER or (role is VllmRole.NONE and server and server.kind == "vllm"):
         v.offload = parse_vllm_offload(d.cmdline, source="process")
@@ -2485,7 +2763,10 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                 v.segments.append(Segment("KV pool (init)", kv_bytes, "kv"))
             rem = total - (w_bytes or 0) - (kv_bytes or 0)
             if rem > 0:
-                rem_kind = "runtime" if (w_bytes is not None and kv_bytes is not None) else "unknown"
+                bd = v.vllm_breakdown
+                complete = (w_bytes is not None and kv_bytes is not None
+                            and bd.stages_total == bd.weights_stages_reported == bd.kv_stages_reported)
+                rem_kind = "runtime" if complete else "unknown"
                 v.segments.append(Segment("other / unattributed", rem, rem_kind))
             vllm_segmented = True
 

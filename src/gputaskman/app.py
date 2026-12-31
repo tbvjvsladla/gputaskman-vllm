@@ -38,6 +38,8 @@ from .llm import (
     redact_cmdline,
     server_gauge_text,
     vllm_rate_text,
+    vllm_partial_text,
+    vllm_stage_text,
 )
 from .nvml import NvDevice, format_metric
 from .procinfo import VLLM_PIPELINE_NOTE
@@ -45,7 +47,7 @@ from .recovery import LiveCollectors
 from .vllm_endpoints import EndpointSampler
 from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
                      c2c_line, inferred_note, intel_memory_note, macos_memory_label, macos_note, numa_line, numa_note,
-                     vram_label, vram_total_label, wddm_fallback_note, wsl_note)
+                     row_vram_label, vram_label, vram_total_label, wddm_fallback_note, wsl_note)
 
 # Width of the " used / total" label on the VRAM line; " 999.99 GB / 999.99 GB" is 22, so labels up to 1 TB line up.
 USED_LABEL_WIDTH = 22
@@ -414,7 +416,8 @@ def render_vllm_breakdown(
             # Subtract activation_peak from NVML diff only for visual non-overlap in the stacked bar
             other_vis = max(0, bd.other_runtime_bytes - (bd.activation_peak_bytes or 0))
             if other_vis > 0:
-                bar1_parts.append((other_vis, "grey58", "Other / Runtime"))
+                complete = bd.stages_total == bd.weights_stages_reported == bd.kv_stages_reported
+                bar1_parts.append((other_vis, "grey58", "Other / Runtime" if complete else "Other / Unattributed"))
         elif bd.cuda_graph_bytes:
             bar1_parts.append((bd.cuda_graph_bytes, "grey58", "CUDA Graph"))
 
@@ -485,6 +488,7 @@ def render_vllm_breakdown(
         tag = "[Init profile, STALE]" if bd.stale else "[Init profile]"
         w_line.append(f"{gb(bd.weights_bytes):>10}", style="yellow" if bd.stale else "bold dodger_blue2")
         w_line.append(f"  {tag}", style="yellow" if bd.stale else "grey62")
+        w_line.append(vllm_partial_text(bd.weights_stages_reported, bd.stages_total), style="yellow")
     else:
         w_line.append(f"{'N/A':>10}", style="grey62")
         w_line.append("  [init log unavailable]", style="grey62")
@@ -513,7 +517,8 @@ def render_vllm_breakdown(
         kv_used_line.append(f"  ({bd.kv_pool_usage_ratio * 100:.1f}% of unknown pool)  [metrics ratio only]", style="grey62")
     else:
         kv_used_line.append(f"{'N/A':>10}", style="grey62")
-        kv_used_line.append("  [metrics unavailable]", style="grey62")
+        reason = "a stage's KV allocation or usage is unknown" if bd.stages else "metrics unavailable"
+        kv_used_line.append(f"  [{reason}]", style="grey62")
     lines.append(kv_used_line)
 
     kv_unused_line = Text()
@@ -540,6 +545,7 @@ def render_vllm_breakdown(
         kv_stale = bd.stale and kv_from_init
         kv_line.append(f"{gb(bd.kv_allocated_bytes):>10}", style="yellow" if kv_stale else "bold")
         kv_line.append(f"  {kv_tag}", style="yellow" if kv_stale else "grey62")
+        kv_line.append(vllm_partial_text(bd.kv_stages_reported, bd.stages_total), style="yellow")
     else:
         kv_line.append(f"{'N/A':>10}", style="grey62")
         kv_line.append("  [init log / engine config unavailable]", style="grey62")
@@ -585,6 +591,7 @@ def render_vllm_breakdown(
     rw_line = Text("  Running / Waiting      ")
     rw_line.append(f"{f'{run_s} / {wait_s}':>10}", style="bold" if (bd.running_requests is not None or bd.waiting_requests is not None) else "grey62")
     lines.append(rw_line)
+    lines.extend(Text(f"    {vllm_stage_text(stage)}", style="grey70") for stage in bd.stages)
 
     meta_parts: list[str] = []
     if bd.kv_num_gpu_blocks is not None:
@@ -1447,7 +1454,7 @@ class GpuTaskManager(App):
                 Text(r.name),
                 kind_label(r.kind),
                 Text(" ".join(r.detail.runtimes[:3]), style="grey70"),
-                Text(vram_label(r.gpu), justify="right", style="bold" if r.gpu.attributed else "grey62"), shared, paged,
+                Text(row_vram_label(r), justify="right", style="bold" if r.gpu.attributed else "grey62"), shared, paged,
                 pct(r.gpu.gpu_pct if engines else None),
                 pct(e.get("3d", 0) + e.get("compute", 0) if split else None),
                 pct(e.get("copy", 0) if split else None),

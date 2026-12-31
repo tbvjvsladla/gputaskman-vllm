@@ -84,7 +84,8 @@ MODEL_KINDS = {"LLM": "LLM", "decision model": "decision", "embedding model": "e
                "reranker": "embedding", "speech model": "speech"}
 AI_KINDS = {"LLM", "decision", "decision?", "embedding", "speech", "diffusion", "AI", "AI+video"}
 _DECISION_NAME = re.compile(r"(?<![a-z0-9])(?:openjev|laya|julia-1|lev|kev)(?![a-z0-9])", re.I)
-_VLLM_WORKER = re.compile(r"VLLM::(?:EngineCore|Worker(?:_TP[0-9]+)?)")
+_VLLM_WORKER = re.compile(
+    r"VLLM::(?:EngineCore|Worker(?:_TP[0-9]+)?|StageEngineCoreProc_stage[0-9]+_replica[0-9]+(?:_DP[0-9]+)?)")
 _VLLM_PP_WORKER = re.compile(r"VLLM::Worker_PP[0-9]+(?:_TP[0-9]+)?")
 VLLM_PIPELINE_NOTE = "vLLM pipeline worker. API discovery skipped because the title does not identify a server."
 MiB = 1 << 20
