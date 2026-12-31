@@ -2543,16 +2543,19 @@ def _build_vllm_breakdown(
     if kv_ratio is not None:
         notes.append("KV Pool Occupied includes prefix-cached blocks; Active Requests KV requires vLLM instrumentation.")
 
-    if (total_vram_used is not None and weights is not None and kv_alloc is not None and not stale):
-        diff = total_vram_used - weights - kv_alloc
+    # An engine that made no KV pool holds none of it, so the rest of its VRAM is still known.
+    kv_held = 0 if no_kv_pool else kv_alloc
+    if (total_vram_used is not None and weights is not None and kv_held is not None and not stale):
+        diff = total_vram_used - weights - kv_held
         if diff >= 0:
             other_runtime: int | None = diff
-            _record("other_runtime_bytes", "derived:nvml_used-weights-kv_allocated", nvml_ts, "derived")
+            _record("other_runtime_bytes",
+                    "derived:nvml_used-weights" + ("" if no_kv_pool else "-kv_allocated"), nvml_ts, "derived")
         else:
             other_runtime = None
             _record("other_runtime_bytes", "unavailable", None, "unavailable")
             notes.append(
-                f"Reconciliation mismatch: init weights ({gb(weights)}) + KV pool ({gb(kv_alloc)}) "
+                f"Reconciliation mismatch: init weights ({gb(weights)}) + KV pool ({gb(kv_held)}) "
                 f"exceeds measured process VRAM ({gb(total_vram_used)}); Other/Unattributed requires reconciliation."
             )
     else:
@@ -2818,7 +2821,7 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
             rem = total - (w_bytes or 0) - (kv_bytes or 0)
             if rem > 0:
                 bd = v.vllm_breakdown
-                complete = (w_bytes is not None and kv_bytes is not None
+                complete = (w_bytes is not None and (kv_bytes is not None or bd.kv_pool_absent)
                             and bd.stages_total == bd.weights_stages_reported == bd.kv_stages_reported)
                 rem_kind = "runtime" if complete else "unknown"
                 v.segments.append(Segment("other / unattributed", rem, rem_kind))

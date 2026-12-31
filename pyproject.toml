@@ -1,6 +1,6 @@
 [project]
 name = "gputaskman-vllm"
-version = "0.9.0+vllm.0.2.0"
+version = "0.9.0+vllm.0.2.1"
 description = "vLLM-enhanced fork of gputaskman (v0.9.0): an htop for what's inside your GPU with vLLM VRAM/KV memory breakdown, optional config.yaml knob (including docker_container logs), GB10 unified memory display, and 3-pane layout cycling"
 readme = "README.md"
 license = "MIT"

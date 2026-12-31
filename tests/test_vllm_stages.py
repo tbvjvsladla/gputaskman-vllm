@@ -444,19 +444,25 @@ class C4ContainerVramTests(unittest.TestCase):
         self.assert_unknown(data, "again")
 
 
+def pool_snapshot(blocks, configured, used_mib=17715):
+    """One engine with 15.94 GiB of weights whose log has no KV line; blocks=1 means it made no KV pool."""
+    label = f'{{engine="0",model_name="{MODEL}"}}'
+    text = (f'vllm:cache_config_info{{block_size="16",engine="0",kv_cache_memory_bytes="{configured}",'
+            f'kv_cache_size_tokens="None",num_gpu_blocks="{blocks}"}} 1.0\n'
+            f"vllm:num_requests_running{label} 0.0\nvllm:num_requests_waiting{label} 0.0\n"
+            f"vllm:kv_cache_usage_perc{label} 0.0\n")
+    log = ("(EngineCore pid=1) INFO 12-31 02:49:28 [m.py:1] Model loading took 15.94 GiB memory\n"
+           "(EngineCore pid=1) INFO 12-31 02:49:39 [m.py:2] Graph capturing finished in 11 secs, took 0.72 GiB\n")
+    return sample([Server("tts", TTS_ID, log=log, metrics_text=text)], ((100, used_mib),), {100: TTS_ID})[0]
+
+
 class C5UnallocatedKvTests(unittest.IsolatedAsyncioTestCase):
     """A model without a KV cache: vLLM reports one (null) block and echoes the configured bytes."""
 
     REASON = "the engine created no KV pool"
 
     def snapshot(self, blocks, configured):
-        label = f'{{engine="0",model_name="{MODEL}"}}'
-        text = (f'vllm:cache_config_info{{block_size="16",engine="0",kv_cache_memory_bytes="{configured}",'
-                f'kv_cache_size_tokens="None",num_gpu_blocks="{blocks}"}} 1.0\n'
-                f"vllm:num_requests_running{label} 0.0\nvllm:num_requests_waiting{label} 0.0\n"
-                f"vllm:kv_cache_usage_perc{label} 0.0\n")
-        log = "(EngineCore pid=1) INFO 12-31 02:49:28 [m.py:1] Model loading took 15.94 GiB memory\n"
-        return sample([Server("tts", TTS_ID, log=log, metrics_text=text)], ((100, 17715),), {100: TTS_ID})[0]
+        return pool_snapshot(blocks, configured)
 
     def assert_no_pool(self, snap):
         bd = memory(to_dict(snap))
@@ -496,6 +502,55 @@ class C5UnallocatedKvTests(unittest.IsolatedAsyncioTestCase):
         for label in ("KV Cache Allocated", "KV Cache Used", "KV Cache Unused"):
             self.assertRegex(text, rf"{label} +N/A  \[{self.REASON}\]")
         self.assertIn("is not counted", text)
+
+
+class C6NoKvPoolRemainderTests(unittest.IsolatedAsyncioTestCase):
+    """Without a KV pool, all measured VRAM beyond the weights is the remainder."""
+
+    def test_remainder_is_the_vram_beyond_the_weights(self):
+        for configured in (4 * GiB, 0):
+            with self.subTest(configured=configured):
+                snap = pool_snapshot(1, configured)
+                bd = memory(to_dict(snap))
+                self.assertIsNone(bd["kv_allocated_bytes"])
+                self.assertEqual(bd["other_runtime_bytes"], 17715 * 1024**2 - bd["weights_bytes"])
+                self.assertEqual(bd["measurement_confidence"]["other_runtime_bytes"], "derived")
+                self.assertEqual(bd["data_sources"]["other_runtime_bytes"], "derived:nvml_used-weights")
+                self.assertIn("Other/Unattributed: 1.36 GB  [NVML diff, derived]", to_text(snap))
+
+    def test_summary_segments_treat_the_remainder_as_runtime(self):
+        row = next(p for p in to_dict(pool_snapshot(1, 4 * GiB))["processes"] if p["host"] == "config")
+        self.assertEqual([(s["label"], s["kind"]) for s in row["llm"]["segments"]],
+                         [("weights (init)", "weights"), ("other / unattributed", "runtime")])
+
+    def test_a_pool_of_unknown_size_leaves_the_remainder_unknown(self):
+        for blocks in (409, None):
+            with self.subTest(blocks=blocks):
+                snap = pool_snapshot(blocks, None)
+                bd = memory(to_dict(snap))
+                self.assertIsNotNone(bd["weights_bytes"])
+                self.assertIsNotNone(bd["total_vram_used_bytes"])
+                self.assertEqual((bd["kv_allocated_bytes"], bd["other_runtime_bytes"]), (None, None))
+                self.assertIn("Other/Unattributed: N/A  [requires reconciliation]", to_text(snap))
+
+    def test_weights_beyond_the_measured_vram_are_a_mismatch(self):
+        bd = memory(to_dict(pool_snapshot(1, 0, used_mib=10000)))
+        self.assertIsNone(bd["other_runtime_bytes"])
+        self.assertTrue(any("exceeds measured process VRAM" in note for note in bd["notes"]), bd["notes"])
+
+    async def test_inspector_bar_includes_the_remainder(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "c1"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(pool_snapshot(1, 4 * GiB))
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+        self.assertIn("■ Model Weights 15.94 GB  ■ Other / Runtime 1.36 GB", text)
+        self.assertNotIn("■ CUDA Graph", text)
+        self.assertRegex(text, r"Other/Unattributed +1\.36 GB  \[NVML diff, derived\]")
+        self.assertRegex(text, r"CUDA Graph +737 MB")
 
 
 class StageDisplayTests(unittest.IsolatedAsyncioTestCase):

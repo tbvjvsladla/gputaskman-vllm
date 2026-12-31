@@ -160,7 +160,7 @@ vllm:
 
 ### KV 캐시가 없는 모델
 
-분류·라우팅·판단용 모델 중에는 KV 캐시를 만들지 않는 것이 있습니다. 이때 서버 설정에 `kv-cache-memory-bytes`를 적었더라도 vLLM은 그 메모리를 할당하지 않습니다. 0.2.0부터는 엔진이 KV 캐시를 만들지 않았다고 보고하면 `N/A`와 `the engine created no KV pool`을 표시하고, 설정값을 사용량으로 세지 않습니다.
+분류·라우팅·판단용 모델 중에는 KV 캐시를 만들지 않는 것이 있습니다. 이때 서버 설정에 `kv-cache-memory-bytes`를 적었더라도 vLLM은 그 메모리를 할당하지 않습니다. 0.2.0부터는 엔진이 KV 캐시를 만들지 않았다고 보고하면 `N/A`와 `the engine created no KV pool`을 표시하고, 설정값을 사용량으로 세지 않습니다. 0.2.1부터는 이런 모델도 VRAM에서 가중치를 뺀 나머지를 `Other`로 보여 줍니다.
 
 ### 여러 단계로 나뉜 서버
 
@@ -262,6 +262,6 @@ uv run --locked python -B tools/live_e2e_vllm.py --self-check
 
 ## 원본 프로젝트와 라이선스
 
-[gputaskman](https://github.com/shanselman/gputaskman)의 v0.9.0 기반 커밋 `f098950`에서 vLLM 메모리 분석, 서버별 YAML 설정, 화면 배치를 확장한 포크입니다. 버전은 원본 버전 뒤에 `+vllm.<major>.<minor>.<patch>`를 붙입니다. 현재 버전은 `0.9.0+vllm.0.2.0`입니다.
+[gputaskman](https://github.com/shanselman/gputaskman)의 v0.9.0 기반 커밋 `f098950`에서 vLLM 메모리 분석, 서버별 YAML 설정, 화면 배치를 확장한 포크입니다. 버전은 원본 버전 뒤에 `+vllm.<major>.<minor>.<patch>`를 붙입니다. 현재 버전은 `0.9.0+vllm.0.2.1`입니다.
 
 [플랫폼별 기능과 명령](docs/UPSTREAM_README.md) · [측정 방식과 한계](docs/DEEP-DIVE.md) · [MIT License](LICENSE) © 2026 Scott Hanselman
