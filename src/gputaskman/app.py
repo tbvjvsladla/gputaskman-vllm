@@ -47,7 +47,7 @@ from .recovery import LiveCollectors
 from .vllm_endpoints import EndpointSampler
 from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
                      c2c_line, inferred_note, intel_memory_note, macos_memory_label, macos_note, numa_line, numa_note,
-                     row_vram_label, vram_label, vram_total_label, wddm_fallback_note, wsl_note)
+                     row_vram_label, vram_total_label, wddm_fallback_note, wsl_note)
 
 # Width of the " used / total" label on the VRAM line; " 999.99 GB / 999.99 GB" is 22, so labels up to 1 TB line up.
 USED_LABEL_WIDTH = 22
@@ -1514,10 +1514,10 @@ class GpuTaskManager(App):
         else:
             paged_text = ("   paged(est) ", gb(r.gpu.paged_out) if wddm and r.gpu.paged_available else "n/a")
         if unified_platform(s):  # unified memory: no separate shared or paged bucket exists
-            hdr = Text.assemble(("GPU mem ", "bold"), (vram_label(r.gpu), "bold"),
+            hdr = Text.assemble(("GPU mem ", "bold"), (row_vram_label(r), "bold"),
                                 "   engines ", engines if has_engine_counters(s, r) else "n/a")
         else:
-            hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   shared(RAM) ",
+            hdr = Text.assemble(("VRAM ", "bold"), (row_vram_label(r), "bold"), "   shared(RAM) ",
                                 (gb(r.gpu.shared) if has_shared_counters(s, r) else "n/a",
                                  "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill and s.vram_pressure
                                  else ""),

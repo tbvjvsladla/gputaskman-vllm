@@ -578,8 +578,9 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                    f"tx {format_metric(tx, '.0f')} MB/s")
     out.append("")
     shown = s.procs[:limit]
+    vram_w = max([9] + [len(row_vram_label(p)) for p in shown])  # "Σ 12.44 GB" is wider than 9
     w = max([7] + [len(p.pid_label) for p in shown])  # host PIDs like W:120880 are wider
-    out.append(f"{'PID':>{w}}  {'PROCESS':<24} {'KIND':<10} {'RUNTIME':<24} {'VRAM':>9} {'SHARED':>8} {'PAGED':>8} {'GPU%':>5}  INSIDE")
+    out.append(f"{'PID':>{w}}  {'PROCESS':<24} {'KIND':<10} {'RUNTIME':<24} {'VRAM':>{vram_w}} {'SHARED':>8} {'PAGED':>8} {'GPU%':>5}  INSIDE")
     for p in shown:
         wddm = has_wddm_counters(s, p)
         shared = gb(p.gpu.shared) if has_shared_counters(s, p) and p.gpu.shared >= 1 << 20 else ""
@@ -592,7 +593,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             paged = "N/A" if not p.gpu.attributed or p.gpu.graphics_swapped is None else gb(p.gpu.graphics_swapped)
         pid = p.pid_label
         pct = f"{p.gpu.gpu_pct:.0f}" if has_engine_counters(s, p) else "n/a"
-        out.append(f"{pid:>{w}}  {p.name[:24]:<24} {p.kind:<10} {p.runtime[:24]:<24} {row_vram_label(p):>9} {shared:>8} "
+        out.append(f"{pid:>{w}}  {p.name[:24]:<24} {p.kind:<10} {p.runtime[:24]:<24} {row_vram_label(p):>{vram_w}} {shared:>8} "
                    f"{paged:>8} {pct:>5}  {p.inside}")
         if line := numa_line(s, p):
             out.append(" " * (w + 2) + line)
@@ -632,7 +633,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             labels = p.detail.launch_labels()
             if path_args or labels or p.detail.vllm_pipeline_worker:
                 out.append("")
-                out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
+                out.append(f"== {p.name} ({p.pid_label})  VRAM {row_vram_label(p)}")
                 if p.detail.vllm_pipeline_worker:
                     out.append(f"   {VLLM_PIPELINE_NOTE}")
                 for m in path_args:
@@ -641,7 +642,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                     out.append(f"   launch arg: {label}")
             continue
         out.append("")
-        out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
+        out.append(f"== {p.name} ({p.pid_label})  VRAM {row_vram_label(p)}")
         for i, g in enumerate(p.llm.models):
             kind = p.llm.kind_label(i)
             ev = p.llm.files[i].evidence if i < len(p.llm.files) else ""

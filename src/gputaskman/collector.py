@@ -1063,6 +1063,7 @@ class Collector:
                 members = []
             pids = sorted(r.pid for r in members)
             if pids:
+                notes[0] = "Configured vLLM endpoint (local processes confirmed by its container's cgroup)."
                 notes.append(f"VRAM is the sum of measured PIDs {', '.join(map(str, pids))}, whose cgroups are "
                              f"container {ep.docker_container}. Totals already count them in their own rows.")
             view = build_view(

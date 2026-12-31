@@ -235,9 +235,8 @@ _VLLM_LOG_UNITS = {
     "kb": 1 << 10,
     "b": 1,
 }
-_VLLM_PRE_INIT_BANNER = re.compile(
-    r"\b(?:Initializing a V1 LLM engine|Initializing an LLM engine|vLLM API server version)\b", re.I
-)
+_VLLM_ENGINE_BANNER = re.compile(r"\bInitializing (?:a V1|an) LLM engine\b", re.I)
+_VLLM_PRE_INIT_BANNER = re.compile(rf"{_VLLM_ENGINE_BANNER.pattern}|\bvLLM API server version\b", re.I)
 _VLLM_START_SERVER_BANNER = re.compile(r"\bStarting vLLM\b", re.I)
 _VLLM_WEIGHTS_RX = re.compile(
     r"(?:Model loading took|Loading model weights took)\s+([\d.]+)\s*(GiB|GB|MiB|MB)\b", re.I
@@ -292,7 +291,8 @@ _VLLM_STAGE_PREFIX = re.compile(r"\(StageEngineCoreProc_stage(\d+)_replica(\d+)(
 _VLLM_STAGE_BANNER_BYTES = re.compile(rb"StageEngineCoreProc_stage[^\n]*Initializing ")
 
 _vllm_log_cache: dict[tuple[str, float], tuple[tuple[int, int, int], VllmInitProfile | None]] = {}
-_vllm_docker_log_cache: dict[tuple[str, float], tuple[str | None, float, VllmInitProfile | None]] = {}
+# (container id + start, checked at, profile, whether the startup was seen to finish)
+_vllm_docker_log_cache: dict[tuple[str, float], tuple[str | None, float, VllmInitProfile | None, bool]] = {}
 _VLLM_DOCKER_CHECK_TTL = 5.0
 _VLLM_DOCKER_FAIL_TTL = 10.0
 _docker_id_cache: dict[str, tuple[float, str | None]] = {}
@@ -577,7 +577,11 @@ def _parse_vllm_init_lines(
 
         if _VLLM_PRE_INIT_BANNER.search(text):
             if unit is None:
-                if blocks[None]["has_metric"]:
+                # An engine without a stage prefix after stage blocks is a later single-engine run.
+                # The API server version line also appears among a multi-stage run's own stage lines.
+                if len(blocks) > 1 and _VLLM_ENGINE_BANNER.search(text):
+                    blocks = {None: _empty_block()}
+                elif blocks[None]["has_metric"]:
                     blocks[None] = _empty_block()
                 continue
             # A stage initializing again means the server restarted: every stage of the old run is gone.
@@ -740,13 +744,28 @@ def docker_container_id(container: str) -> str | None:
     return container_id
 
 
+def _vllm_startup_finished(lines: list[str]) -> bool:
+    """Whether the API server started after the last engine initialization in these lines."""
+    finished = False
+    for line in lines:
+        if _VLLM_PRE_INIT_BANNER.search(line):
+            finished = False
+        elif _VLLM_START_SERVER_BANNER.search(line):
+            finished = True
+    return finished
+
+
 def parse_vllm_docker_logs(
     container: str,
     *,
     process_start: float | None = None,
     timeout_s: float = 3.0,
 ) -> VllmInitProfile | None:
-    """Parse vLLM startup memory metrics from `docker logs <container>`, cached per container start."""
+    """Parse vLLM startup memory metrics from `docker logs <container>`.
+
+    The logs of the current container start are read again after each TTL until the API server has
+    started, because a read made during startup can hold only some of the stages.
+    """
     name = (container or "").strip()
     if not name or any(ch.isspace() for ch in name):
         return None
@@ -754,7 +773,7 @@ def parse_vllm_docker_logs(
     cache_key = (name, round(process_start or 0.0, 1))
     cached = _vllm_docker_log_cache.get(cache_key)
     if cached is not None:
-        prev_sig, checked_at, prev_profile = cached
+        prev_sig, checked_at, prev_profile, _ = cached
         ttl = _VLLM_DOCKER_FAIL_TTL if prev_sig is None else _VLLM_DOCKER_CHECK_TTL
         if now - checked_at < ttl:
             return prev_profile
@@ -768,11 +787,11 @@ def parse_vllm_docker_logs(
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        _vllm_docker_log_cache[cache_key] = (None, now, None)
+        _vllm_docker_log_cache[cache_key] = (None, now, None, False)
         return None
 
     if insp.returncode != 0 or not insp.stdout.strip():
-        _vllm_docker_log_cache[cache_key] = (None, now, None)
+        _vllm_docker_log_cache[cache_key] = (None, now, None, False)
         return None
 
     parts = insp.stdout.strip().split(None, 1)
@@ -780,26 +799,31 @@ def parse_vllm_docker_logs(
     started_raw = parts[1].strip() if len(parts) > 1 else ""
     sig = f"{cid}:{started_raw}"
 
+    previous = None
     if cached is not None and cached[0] == sig:
-        _vllm_docker_log_cache[cache_key] = (sig, now, cached[2])
-        return cached[2]
+        previous, finished = cached[2], cached[3]
+        if finished:
+            _vllm_docker_log_cache[cache_key] = (sig, now, previous, True)
+            return previous
 
     _, started_epoch = _parse_vllm_timestamp(started_raw)
+    # docker logs keeps the output of earlier starts; --since leaves it out.
+    since = ["--since", started_raw] if started_raw else []
     try:
         logs_proc = subprocess.run(
-            ["docker", "logs", name],
+            ["docker", "logs", *since, name],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=timeout_s,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        _vllm_docker_log_cache[cache_key] = (None, now, None)
-        return None
+        _vllm_docker_log_cache[cache_key] = (None if previous is None else sig, now, previous, False)
+        return previous
 
     if logs_proc.returncode != 0 or not logs_proc.stdout:
-        _vllm_docker_log_cache[cache_key] = (sig, now, None)
-        return None
+        _vllm_docker_log_cache[cache_key] = (sig, now, previous, False)
+        return previous
 
     raw_bytes = logs_proc.stdout
     lines = _read_latest_vllm_init_lines(io.BytesIO(raw_bytes), len(raw_bytes))
@@ -809,9 +833,13 @@ def parse_vllm_docker_logs(
         file_mtime=started_epoch if started_epoch is not None else time.time(),
         process_start=process_start,
     )
+    if result is None:
+        result = previous
+    # Output past the scan limit is not read again, so a log without the server start line stays cheap.
+    finished = _vllm_startup_finished(lines) or len(raw_bytes) > _VLLM_LOG_MAX_SCAN
     if len(_vllm_docker_log_cache) > 64:
         _vllm_docker_log_cache.clear()
-    _vllm_docker_log_cache[cache_key] = (sig, now, result)
+    _vllm_docker_log_cache[cache_key] = (sig, now, result, finished)
     return result
 
 

@@ -183,7 +183,36 @@ def memory(data, name="tts"):
     return config_rows(data)[name]["llm"]["vllm_memory"]
 
 
+class DockerLog:
+    """`docker logs` of one container whose output grows between reads; every read happens past the TTL."""
+
+    def __init__(self, text="", old_run=""):
+        self.text, self.old_run = text, old_run  # old_run: printed before this start, so --since leaves it out
+        self.reads, self.clock, self.fails = 0, 1000.0, False
+
+    def run(self, command, *args, **kwargs):
+        if command[1] != "logs":
+            return subprocess.CompletedProcess(command, 0, f"{TTS_ID} 1970-01-01T00:00:01Z\n", "")
+        self.reads += 1
+        text = self.text if "--since" in command else self.old_run + self.text
+        return subprocess.CompletedProcess(command, int(self.fails), text.encode(), b"")
+
+    def read(self):
+        self.clock += 3600
+        with patch("subprocess.run", side_effect=self.run), \
+                patch("gputaskman.llm.time.monotonic", lambda: self.clock):
+            return llm.parse_vllm_docker_logs("tts", process_start=0.0)
+
+
+PLAIN_RUN = ("INFO 12-31 03:00:00 [core.py:1] Initializing a V1 LLM engine\n"
+             "INFO 12-31 03:00:01 [model_runner.py:2] Model loading took 1.00 GiB memory\n"
+             "INFO 12-31 03:00:02 [base.py:3] Available KV cache memory: 2.00 GiB\n")
+
+
 class C1StageLogTests(unittest.TestCase):
+    def setUp(self):
+        llm._vllm_docker_log_cache.clear()
+
     def assert_tts(self, profile):
         self.assertEqual(profile.weights_bytes, gib(4.13) + gib(0.22))
         self.assertEqual(profile.kv_allocated_bytes, gib(1.59))
@@ -227,6 +256,55 @@ class C1StageLogTests(unittest.TestCase):
         profile = parse(run + run.replace("1.00 GiB", "1.50 GiB"))
         self.assertEqual((profile.weights_bytes, profile.kv_allocated_bytes), (gib(1.5), gib(2.0)))
         self.assertEqual(stages(profile), {})
+
+    def test_docker_log_read_during_startup_is_read_again(self):
+        for first in (banner(0) + loaded(0, 4.13), "(APIServer pid=1) INFO boot\n"):
+            with self.subTest(first=first[:20]):
+                llm._vllm_docker_log_cache.clear()
+                log = DockerLog(first)
+                log.read()
+                log.text = TTS_LOG
+                self.assert_tts(log.read())
+
+    def test_finished_startup_is_not_read_again(self):
+        for text in (TTS_LOG, PLAIN_RUN + "(APIServer pid=1) INFO Starting vLLM server on http://0.0.0.0:8000\n"):
+            with self.subTest(text=text[:20]):
+                llm._vllm_docker_log_cache.clear()
+                log = DockerLog(text)
+                first = log.read()
+                self.assertIs(log.read(), first)
+                self.assertEqual(log.reads, 1)
+
+    def test_an_earlier_start_of_the_container_is_not_read(self):
+        log = DockerLog("(APIServer pid=1) INFO boot\n", old_run=TTS_LOG)
+        self.assertIsNone(log.read())
+        log.text += banner(0) + loaded(0, 3.0)
+        self.assertEqual(log.read().weights_bytes, gib(3.0))
+
+    def test_failed_reread_keeps_what_was_read(self):
+        log = DockerLog(banner(0) + loaded(0, 4.13))
+        first = log.read()
+        log.fails = True
+        self.assertIs(log.read(), first)
+        log.fails, log.text = False, "(APIServer pid=1) INFO the startup lines are gone\n"
+        self.assertIs(log.read(), first)
+
+    def test_log_past_the_scan_limit_is_not_read_again(self):
+        log = DockerLog(banner(0) + loaded(0, 4.13))
+        with patch("gputaskman.llm._VLLM_LOG_MAX_SCAN", 64):
+            first = log.read()
+            self.assertIs(log.read(), first)
+        self.assertEqual(log.reads, 1)
+
+    def test_later_single_engine_run_replaces_the_stage_run(self):
+        profile = parse(TTS_LOG + PLAIN_RUN)
+        self.assertEqual((profile.weights_bytes, profile.kv_allocated_bytes), (gib(1.0), gib(2.0)))
+        self.assertEqual(stages(profile), {})
+
+    def test_api_version_line_between_stage_lines_keeps_the_stages(self):
+        version = "(APIServer pid=175) INFO 12-31 02:49:30 [utils.py:1] vLLM API server version 0.36.1\n"
+        self.assert_tts(parse(banner(0) + loaded(0, 4.13) + kv_memory(0, 1.59) + version
+                              + banner(1) + loaded(1, 0.22) + API_LINE))
 
 
 class C2StageMetricTests(unittest.TestCase):
@@ -347,6 +425,34 @@ class StageDisplayTests(unittest.IsolatedAsyncioTestCase):
         snap, _ = sample([Server("tts", TTS_ID, metrics_text=metrics(usage1="0.5"))])
         text = to_text(snap)
         self.assertIn("KV Pool Occupied: N/A  [a stage's KV allocation or usage is unknown]", text)
+
+    def large_snapshot(self):
+        return sample([Server("tts", TTS_ID)], ((100, 12000), (101, 735)), {100: TTS_ID, 101: TTS_ID})[0]
+
+    def test_text_report_heading_and_columns_show_the_sum(self):
+        lines = to_text(self.large_snapshot()).splitlines()
+        self.assertIn("== tts (C:1)  VRAM Σ 12.44 GB", lines)
+        header = next(line for line in lines if line.lstrip().startswith("PID "))
+        row = next(line for line in lines if line.lstrip().startswith("C:1 "))
+        self.assertEqual(row.index("Σ 12.44 GB") + len("Σ 12.44 GB"), header.index("VRAM") + len("VRAM"))
+
+    def test_note_of_a_confirmed_row_does_not_deny_local_processes(self):
+        confirmed = self.snapshot().procs
+        row = next(p for p in confirmed if p.origin == "config")
+        self.assertNotIn("no local PID matched", " ".join(row.llm.notes))
+        unconfirmed = next(p for p in sample([Server("tts", TTS_ID)])[0].procs if p.origin == "config")
+        self.assertIn("no local PID matched", " ".join(unconfirmed.llm.notes))
+
+    async def test_inspector_heading_shows_the_sum(self):
+        snap = self.large_snapshot()
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "c1"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                heading = app.query_one("#inspector", Static).content.renderables[0].plain
+                self.assertTrue(heading.startswith("VRAM Σ 12.44 GB "), heading)
 
     async def test_table_and_inspector(self):
         snap = self.snapshot()
