@@ -16,26 +16,30 @@ import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
+import psutil
 from rich.console import Console
 from rich.table import Table
+from textual.geometry import Size
 from textual.widgets import Footer, Select, Static
 
 from gputaskman import amdsmi
 from gputaskman.amdsmi import AmdSmi, _read_vram_bytes
 from gputaskman.adl import Adl, _Metrics
-from gputaskman.app import GpuTaskManager, explain, spark, stacked_bar
+from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_bar, vram_tail
 from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
+from gputaskman.drm import DrmCard
 from gputaskman.dxgi import Adapter
-from gputaskman.gguf import GgufInfo, read_gguf
+from gputaskman.gguf import GgufInfo, merge_split, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
 from gputaskman.host import HostSample
-from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, is_gpu_device,
-                            llama_server_models, lmstudio_models, ollama_models, parse_flags, parse_load_log,
-                            probe_server, redact_cmdline)
+from gputaskman.llm import (MAX_TENSOR_OVERRIDES, LlmView, LoggedBuffer, ServerInfo, ServerProber, TensorOverride,
+                            _get, api_key, buffer_tier, build_view, gb, is_gpu_device, llama_server_models,
+                            lmstudio_models, log_buffer_text, offload_text, ollama_models, parse_flags,
+                            parse_llama_offload, parse_load_log, probe_server, redact_cmdline)
 from gputaskman.nvml import NvDevice, Nvml
 from gputaskman.pdh import AdapterGpu, GpuCounters, ProcGpu
 from gputaskman.procinfo import (AI_KINDS, AMBIGUOUS_EXTS, MODEL_EXTS, PATH_ARG_CANDIDATES, PATH_ARG_TOKENS,
@@ -46,6 +50,7 @@ from gputaskman.report import to_dict, to_text
 from gputaskman.stores import ollama_names, store_name
 from gputaskman.tcc import TccAdapter
 from tools.capture_screenshots import for_publication
+from test_gguf import LLM_META, gguf_model, split_meta
 
 
 def native(path: str) -> str:
@@ -160,6 +165,27 @@ class CliTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "counter unavailable"):
                     main()
                 collector.return_value.close.assert_called_once()
+
+    def test_piped_text_output_survives_names_the_code_page_cannot_hold(self):
+        # On Windows a pipe or a file gets the ANSI code page, which can't hold every process name or path.
+        snap = snapshot()
+        snap.procs[1].name = "\u5fae\u4fe1.exe"
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [os.path.join(folder, name) for name in ("before.json", "after.json")]
+            for path, procs in zip(paths, ([], snap.procs)):
+                with open(path, "w", encoding="utf-8") as file:
+                    json.dump(to_dict(dataclasses.replace(snap, procs=procs)), file)
+            for args in (["--once", "--no-system"], ["diff", *paths]):
+                raw = io.BytesIO()
+                output = io.TextIOWrapper(raw, encoding="cp1252")
+                with self.subTest(command=args[0]), patch("sys.argv", ["gputaskman", *args]), \
+                        patch("gputaskman.cli.time.sleep"), patch("gputaskman.collector.Collector") as collector, \
+                        contextlib.redirect_stdout(output):
+                    collector.return_value.sample.return_value = snap
+                    main()
+                    output.flush()
+                    self.assertIn(rb"\u5fae\u4fe1.exe", raw.getvalue())
+                    self.assertIn(b"llama-server.exe", raw.getvalue())
 
     def test_out_of_range_gpu_is_rejected(self):
         adapter = Adapter(1, "NVIDIA GPU", 0x10DE, 16 * GiB, 0, False)
@@ -431,6 +457,12 @@ class DeviceSelectionTests(unittest.TestCase):
         self.assertNotIn("CUDA", to_text(s).splitlines()[0])
         self.assertEqual(to_dict(s)["adapter"]["vendor_id"], 0x1002)
 
+    def test_ai_process_doing_video_keeps_both_kinds(self):
+        teams = ProcDetail(1, "ms-teams.exe", runtimes=["ONNX RT"])
+        self.assertEqual(classify(teams, {"decode": 0.5}), "AI")
+        self.assertEqual(classify(teams, {"decode": 3}), "AI+video")
+        self.assertEqual(classify(ProcDetail(2, "player.exe"), {"decode": 3}), "video")
+
     def test_hip_runtime_is_compute_evidence(self):
         self.assertEqual(classify(ProcDetail(1, "worker.exe", runtimes=["HIP"]), {}), "compute")
         for dll in ("amdhip64.dll", "amdhip64_6.dll"):
@@ -478,9 +510,19 @@ class DeviceSelectionTests(unittest.TestCase):
 
         other = Adapter(2, "RTX", 0x10DE, 16 * GiB, 0, False, (6, 0, 0))
         self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu, other]))
-        # TCC remains eligible in the existing DXGI pairing path, so stay conservative.
+        # Full PCI locations also disambiguate TCC devices in another domain.
         compute.driver_model = nv_compute.driver_model = "TCC"
-        self.assertIsNone(select_nv_device(gpu, devices, 0, [compute, gpu]))
+        self.assertIs(select_nv_device(gpu, devices, 0, [compute, gpu]), nv_gpu)
+
+    @patch("gputaskman.collector.sys.platform", "win32")
+    def test_dxgi_listed_mcdm_requires_a_unique_full_pci_match(self):
+        gpu = Adapter(11, "GB300", 0x10DE, 256 * GiB, 0, False, (0x401, 0, 0))
+        mcdm = NvDevice(index=1, pci_bus="00000004:01:00.0", driver_model="MCDM")
+        peer = NvDevice(index=0, pci_bus="00000000:01:00.0", driver_model="WDDM")
+        self.assertIs(select_nv_device(gpu, [peer, mcdm], 0, [gpu]), mcdm)
+        self.assertIsNone(select_nv_device(gpu, [peer], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm, mcdm], 0, [gpu]))
+        self.assertIsNone(select_nv_device(gpu, [mcdm], 0, [gpu, gpu]))
 
 
 class MemoryTests(unittest.TestCase):
@@ -832,6 +874,41 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(row["gpu_pct"], 10)
         self.assertIsNone(row["paged_out_bytes"])
 
+    def test_invalid_windows_memory_values_do_not_mask_other_counters(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        luid = "luid_0x0_0x1_phys_0"
+        pid = "pid_42_" + luid
+        data = {"dedicated": [(pid, float("nan"))], "shared": [(pid, 0)], "committed": [(pid, -1)],
+                "a_dedicated": [(luid, 0)], "a_shared": [(luid, float("inf"))]}
+        with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
+                patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+            processes, adapters = counters.sample()
+        self.assertEqual(processes[1][42].available, {"shared"})
+        self.assertEqual(adapters[1], AdapterGpu(dedicated=0))
+
+    def test_invalid_windows_memory_instance_invalidates_only_its_sum(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        luid = "luid_0x0_0x1_phys_0"
+        pid = "pid_42_" + luid
+        data = {"dedicated": [(pid, GiB), (pid, float("nan")), ("pid_43_" + luid, 0)],
+                "shared": [(pid, 0)], "committed": [(pid, -1), (pid, GiB)],
+                "a_dedicated": [(luid, GiB), (luid[:-1] + "1", -1)], "a_shared": [(luid, 0)]}
+        for fallback in (set(), {"dedicated", "shared"}):
+            counters.fallback_counters = fallback
+            with self.subTest(fallback=fallback), patch.object(counters, "_read", side_effect=lambda k: data.get(k, [])), \
+                    patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+                processes, adapters = counters.sample()
+                gpu = processes[1][42]
+                self.assertEqual(gpu.available, set() if fallback else {"shared"})
+                self.assertIsNone(gpu.shown_vram)
+                self.assertIsNone(gpu.wddm_dedicated_usage)
+                self.assertEqual(gpu.wddm_shared_usage if fallback else gpu.shared, 0)
+                peer = processes[1][43]
+                self.assertEqual(peer.wddm_dedicated_usage if fallback else peer.shown_vram, 0)
+                self.assertEqual(adapters[1], AdapterGpu(shared=0))
+
     def test_invalid_engine_counter_makes_process_unknown_but_keeps_ordinary_overshoot(self):
         counters = GpuCounters.__new__(GpuCounters)
         counters._query = None
@@ -932,6 +1009,79 @@ class MemoryTests(unittest.TestCase):
         s.nv = None
         lines = "\n".join(line.plain for line in GpuTaskManager().render_device(s).renderables)
         self.assertNotIn("free ", lines)
+
+    def test_free_and_shared_line_up_across_gpus_with_different_legends(self):
+        # The legend length varies per GPU; free and shared(RAM) still start in the same column (#159).
+        busy, quiet = snapshot(), snapshot()
+        quiet.vram_used = 9 * GiB
+        quiet.procs = quiet.procs[:1]
+        columns = []
+        for s in (busy, quiet):
+            vram = next(line.plain for line in GpuTaskManager().render_device(s).renderables
+                        if line.plain.startswith("VRAM "))
+            columns.append((vram.index("free "), vram.index("shared(RAM) ")))
+        self.assertEqual(columns[0], columns[1])
+
+    def vram_lines(self, *snaps, width=140):
+        # As on screen: one layout for all the GPUs shown together.
+        with patch.object(GpuTaskManager, "size", new_callable=PropertyMock, return_value=Size(width, 40)):
+            app = GpuTaskManager()
+            layout = app.vram_layout(list(snaps))
+            return [next(line for line in app.render_device(s, layout).renderables
+                         if line.plain.startswith(("VRAM ", "GPU mem "))) for s in snaps]
+
+    def test_free_and_shared_line_up_across_gpus_at_a_real_terminal_width(self):
+        # The bar's width must not depend on each GPU's own tail (#159): at a real width, a GPU without
+        # shared(RAM), free values of different lengths and a 100+ GB label still start their columns together.
+        busy, quiet, big = snapshot(), snapshot(), snapshot()
+        quiet.vram_used, quiet.shared_used = 2 * GiB, 0  # free 14.00 GB, no shared(RAM)
+        big.vram_total, big.vram_used = 192 * GiB, 120 * GiB  # " 120.00 GB / 192.00 GB" is 22 wide
+        for width in (140, 200):  # below and above the width where the bar stops growing
+            with self.subTest(width=width):
+                lines = [line.plain for line in self.vram_lines(busy, quiet, big, width=width)]
+                self.assertEqual(len({line.index("free ") for line in lines}), 1, lines)
+                self.assertEqual(lines[0].index("shared(RAM) "), lines[2].index("shared(RAM) "), lines)
+
+    def test_shared_ram_keeps_its_column_when_free_is_unknown(self):
+        known, unknown = snapshot(), snapshot()
+        unknown.backend = "nvml"  # NVML memory without an NVML reading: free isn't shown
+        for width in (140, 200):
+            with self.subTest(width=width):
+                lines = [line.plain for line in self.vram_lines(known, unknown, width=width)]
+                self.assertNotIn("free ", lines[1])
+                self.assertEqual(lines[0].index("shared(RAM) "), lines[1].index("shared(RAM) "), lines)
+
+    def test_one_gpu_only_makes_room_for_the_columns_it_has(self):
+        # On its own, a GPU with free but no shared(RAM) keeps a long bar (room for free only), and one with
+        # shared(RAM) but no free gets no blank free slot in front of it.
+        free_only, shared_only = snapshot(), snapshot()
+        free_only.shared_used = None
+        shared_only.backend = "nvml"  # NVML memory without an NVML reading: no free
+        line = self.vram_lines(free_only, width=120)[0].plain
+        self.assertEqual(line.index(" 10.00 GB /") - len("VRAM "), 120 - 40 - len("   free 999.99 GB"))
+        line = self.vram_lines(shared_only, width=120)[0].plain
+        bar_end = line.index(" 10.00 GB /")
+        self.assertEqual(line.index("   shared(RAM) "), bar_end + 22)  # right after the 22-wide used/total label
+
+    def test_gpus_without_a_tail_or_with_another_label_still_line_up(self):
+        # A discrete GPU next to one that shows neither free nor shared(RAM), and next to an Intel iGPU whose line
+        # says "GPU mem" (Intel Mac): bar, used/total and free start in the same columns.
+        discrete, plain = snapshot(), snapshot()
+        plain.backend, plain.shared_used = "nvml", None  # no free, no shared(RAM)
+        amd, intel = snapshot(), snapshot()
+        for s, adapter in ((amd, Adapter(11, "Radeon Pro 5500M", 0x1002, 8 * GiB, 0, False)),
+                           (intel, Adapter(22, "Intel UHD 630", 0x8086, 4 * GiB, 0, False))):
+            s.backend, s.adapter, s.shared_used = "metal", adapter, None
+        for pair in ((discrete, plain), (amd, intel)):
+            lines = [line.plain for line in self.vram_lines(*pair)]
+            self.assertEqual(len({line.index(" 10.00 GB /") for line in lines}), 1, lines)
+        self.assertTrue(lines[1].startswith("GPU mem "))
+        self.assertEqual(lines[0].index("free "), lines[1].index("free "), lines)
+
+    def test_vram_line_is_cut_not_wrapped_in_a_narrow_terminal(self):
+        line = self.vram_lines(snapshot(), width=80)[0]
+        self.assertTrue(line.no_wrap)
+        self.assertEqual(line.overflow, "ellipsis")
 
     def test_best_vram_keeps_measured_and_inferred_zero_distinct_from_unknown(self):
         gpu = ProcGpu(dedicated=0, inferred=8 * GiB)
@@ -1247,7 +1397,7 @@ class HandyTests(unittest.TestCase):
             handy=HandyEvidence("handy-computer/nemotron/model.gguf", "model.gguf", "loaded",
                                 "2026-11-02T23:01:00+00:00"),
         )
-        self.assertIn("Handy last log (loaded): model.gguf", s.procs[0].inside)
+        self.assertIn("model.gguf (log)", s.procs[0].inside)
         self.assertIn("not current GPU residency", to_text(s))
         self.assertEqual(to_dict(s)["processes"][0]["handy"]["last_event"], "loaded")
 
@@ -1258,13 +1408,13 @@ class HandyTests(unittest.TestCase):
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(last_model=path, last_event="loaded"),
                 )
-                self.assertEqual(last_log.inside, "Handy last log (loaded): whisper.bin")
+                self.assertEqual(last_log.inside, "whisper.bin (log)")
 
                 selected = ProcRow(
                     10, "handy.exe", "AI", ProcGpu(dedicated=GiB), ProcDetail(10, "handy.exe"),
                     handy=HandyEvidence(selected_model=path),
                 )
-                self.assertEqual(selected.inside, "Handy selected (not load proof): whisper.bin")
+                self.assertEqual(selected.inside, "whisper.bin (selected)")
 
 
 class PathArgumentTests(unittest.TestCase):
@@ -1400,7 +1550,7 @@ class PathArgumentTests(unittest.TestCase):
 
     def test_known_model_operands_and_secrets_are_not_fallback_candidates(self):
         for flag in ("-m", "--model", "--mmproj", "-md", "--model-draft", "--lora",
-                     "--api-key", "--api-key-file"):
+                     "--api-key", "--api-key-file", "--api_key", "--api_key_file"):
             for args in ([flag, self.path], [f"{flag}={self.path}"]):
                 with self.subTest(args=args), patch("gputaskman.procinfo.os.stat") as probe:
                     self.assertEqual(_models_from_path_args(self.detail(*args)), [])
@@ -1634,6 +1784,23 @@ class ModelTests(unittest.TestCase):
             finally:
                 os.chdir(old)
 
+    def test_repeated_model_flags_keep_every_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old, new, projector, draft, first, second = [
+                Path(directory) / name for name in (
+                    "old.gguf", "new.gguf", "mmproj.gguf", "draft.gguf", "a.gguf", "b.gguf")]
+            for path in (old, new, projector, draft, first, second):
+                path.touch()
+            cmd = ["llama-server", "--lora", str(first), "--model", str(old), "--mmproj", str(projector),
+                   "--lora", str(second), f"--model={new}", "--model-draft", str(draft)]
+            self.assertEqual(_models_from_cmdline(cmd), [
+                str(first), str(old), str(projector), str(second), str(new), str(draft)])
+            detail = ProcDetail(1, "llama-server", cmdline=cmd)
+            with patch("gputaskman.procinfo._memory_maps", return_value=[]):
+                ProcInspector().scan(detail)
+            self.assertEqual({m.path for m in detail.models},
+                             {str(first), str(old), str(projector), str(second), str(new), str(draft)})
+
     def test_layer_and_kv_estimates(self):
         model = GgufInfo(
             path="model.gguf", file_size=1000, version=3,
@@ -1646,6 +1813,185 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.gpu_weight_bytes(1), 100)
         self.assertEqual(model.gpu_weight_bytes(0), 0)
         self.assertEqual(model.kv_bytes_per_token(), 64)
+
+    def test_kv_estimate_leaves_out_the_recurrent_layers_of_a_hybrid_model(self):
+        # llama.cpp keeps a per-token KV cache in attention layers only; a recurrent (linear-attention or
+        # state-space) layer keeps a fixed-size state per sequence instead.
+        def kv(**meta):
+            return gguf("hybrid", block_count=4, **{"attention.head_count": 4, "attention.head_count_kv": 2,
+                                                    "embedding_length": 16}, **meta).kv_bytes_per_token()
+        self.assertEqual(kv(), 128)  # 32 bytes a layer at f16
+        self.assertEqual(kv(**{"attention.recurrent_layers": [True, True, True, False]}), 32)
+        self.assertEqual(kv(**{"attention.recurrent_layers": [1, 0, 1, 0]}), 64)  # uint32 and int32 arrays load too
+        self.assertEqual(kv(full_attention_interval=2), 64)  # the 2nd and 4th layers attend
+        self.assertEqual(kv(full_attention_interval=4, **{"attention.recurrent_layers": [False] * 4}), 128)
+        # llama.cpp repeats a scalar across every layer and then ignores full_attention_interval
+        self.assertEqual(kv(full_attention_interval=2, **{"attention.recurrent_layers": 0}), 128)
+        self.assertEqual(kv(**{"attention.recurrent_layers": 1}), 0)
+        for unusable in ({"full_attention_interval": 0}, {"full_attention_interval": True},
+                         {"attention.recurrent_layers": [True, False]},  # llama.cpp refuses a wrong length
+                         {"attention.recurrent_layers": [0.5] * 4}, {"attention.recurrent_layers": -1},
+                         {"attention.recurrent_layers": True}):  # a scalar loads only as uint32
+            with self.subTest(meta=unusable):
+                self.assertEqual(kv(**unusable), 128)  # every layer counts, as without the keys
+
+    def test_hybrid_model_kv_estimate_counts_its_attention_layers_only(self):
+        model = gguf("qwen4exp", block_count=4, context_length=4096, full_attention_interval=4,
+                     **{"attention.head_count": 4, "attention.head_count_kv": 2, "embedding_length": 16})
+        d = ProcDetail(7, "llama-server.exe", cmdline=["llama-server.exe", "-c", "1024"],
+                       models=[MappedModel("m.gguf", 1000, None, True, ["mapped"])])
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            v = build_view(d, GiB, 0, None)
+        self.assertEqual(v.kv_per_token, 32)
+        self.assertEqual(next(s.bytes for s in v.segments if s.kind == "kv"), 32 * 1024)
+        self.assertIn("Hybrid model: the KV estimate counts the 1 attention layer only; the other 3 are recurrent "
+                      "and keep a fixed-size state per sequence, not a per-token KV cache.", v.notes)
+
+    def test_external_per_layer_embedding_table_is_listed_as_a_side_file(self):
+        main = gguf("qwen4exp", block_count=2, context_length=4096, **{"general.name": "Qwen4"})
+        ple = GgufInfo(path="ple.gguf", file_size=8192, version=3, tensor_bytes=8192, ple_bytes=8192)
+        row = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=GiB), ProcDetail(1, "llama-server.exe"),
+                      LlmView(models=[main, ple]))
+        self.assertEqual(row.inside, "Qwen4 0 ?, +per-layer embeddings")
+
+    def write_qwen4_split(self, directory: str) -> tuple[str, str]:
+        first, second = (os.path.join(directory, f"Qwen4-UD-Q4_K_XL-{i:05d}-of-00002.gguf") for i in (1, 2))
+        Path(first).write_bytes(gguf_model({**LLM_META, "general.name": "Qwen4", **split_meta(0, 2, 4)}, [
+            ("blk.0.attn_q.weight", 1024), ("blk.1.attn_q.weight", 1024), ("output.weight", 256)]))
+        Path(second).write_bytes(gguf_model(split_meta(1, 2, 4), [("per_layer_token_embd.weight", 8192)]))
+        return first, second
+
+    def test_split_model_parts_are_one_model_in_the_breakdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe", models=[
+                MappedModel(first, os.path.getsize(first), None, True, ["mapped", "cmdline"]),
+                MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertEqual([g.path for g in v.models], [first])
+        self.assertEqual(v.files[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(v.segments[0].label, "weights")
+        self.assertEqual(v.segments[0].bytes, 1024 + 1024 + 256)  # the per-layer table stays on the CPU
+        self.assertFalse([n for n in v.notes if "Weights need" in n])
+        row = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=4096), d, v)
+        self.assertEqual(row.inside, "Qwen4 10496 ?")
+
+    def test_later_split_part_alone_names_the_whole_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertEqual([(g.path, g.name) for g in v.models], [(first, "Qwen4")])
+
+    def test_missing_split_part_is_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            os.remove(second)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(first, os.path.getsize(first), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertIn("Split GGUF: 1 of 2 part files found", " ".join(v.notes))
+
+    def test_unreadable_part_one_is_noted_without_borrowing_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            Path(first).write_bytes(b"corrupt")
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        notes = " ".join(v.notes)
+        self.assertIn(f"{os.path.basename(first)} could not be read", notes)
+        self.assertIn("part 1 was not read, so model metadata", notes)
+        self.assertIn("KV-cache estimate", notes)
+        self.assertEqual((v.models[0].arch, v.models[0].n_layers, v.kv_per_token), ("?", 0, None))
+
+    def test_missing_part_one_and_unreadable_later_part_are_both_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parts = [os.path.join(directory, f"m-{i:05d}-of-00003.gguf") for i in (1, 2, 3)]
+            Path(parts[1]).write_bytes(gguf_model({**LLM_META, **split_meta(1, 3, 2)}, [
+                ("blk.16.attn_q.weight", 4096), ("token_embd.weight", 2048)]))
+            Path(parts[2]).write_bytes(b"corrupt")
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(parts[1], os.path.getsize(parts[1]), None, True, ["mapped"])])
+            v = build_view(d, 8192, 0, None)
+        notes = " ".join(v.notes)
+        self.assertIn("Split GGUF: 1 of 3 part files found", notes)
+        self.assertIn(f"{os.path.basename(parts[2])} could not be read", notes)
+        self.assertIn("part 1 was not read, so model metadata", notes)
+        self.assertEqual((v.models[0].arch, v.models[0].n_layers, v.models[0].gpu_weight_bytes()), ("?", 0, 4096))
+        self.assertIsNone(v.kv_per_token)
+
+    def test_file_that_is_not_a_part_of_the_split_is_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            Path(second).write_bytes(gguf_model({}, [("blk.0.attn_k.weight", 4096)]))  # no split keys
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(first, os.path.getsize(first), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertIn(f"Split GGUF: 1 of 2 part files found next to {os.path.basename(first)}; "
+                      f"{os.path.basename(second)} is left out because its split.no or split.count does not match",
+                      " ".join(v.notes))
+
+    def test_split_model_is_merged_once_however_many_parts_are_mapped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [os.path.join(directory, f"Big-{i + 1:05d}-of-00004.gguf") for i in range(4)]
+            for i, path in enumerate(paths):
+                meta = {**LLM_META, **split_meta(0, 4, 4)} if i == 0 else split_meta(i, 4, 4)
+                Path(path).write_bytes(gguf_model(meta, [(f"blk.{i % 2}.ffn_up.weight", 1024)]))
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(path, 1024, None, True, ["mapped"]) for path in reversed(paths)])
+            with patch("gputaskman.llm.merge_split", wraps=merge_split) as merge:
+                v = build_view(d, 8192, 0, None)
+        self.assertEqual((merge.call_count, len(v.models)), (1, 1))
+        self.assertEqual(v.source_files, [paths])  # in part order, whichever part the process was seen using first
+
+    def test_part_seen_in_the_process_is_the_file_shown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        s = snapshot()
+        s.procs[0] = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=4096), d, v)
+        model = to_dict(s)["processes"][0]["llm"]["models"][0]
+        self.assertEqual((model["path"], model["source_files"], model["sources"]), (first, [second], ["mapped"]))
+        self.assertIn(f"{os.path.basename(second)}  evidence: in use (mapped)", to_text(s))
+        both = LlmView(models=v.models, files=v.files, source_files=[[first, second]])
+        self.assertEqual(both.file_label(0), f"{os.path.basename(first)} +1 part")
+
+    def test_lmstudio_confirms_a_split_model_as_one_model(self):
+        lms = ServerInfo("lmstudio", "http://127.0.0.1:1234", models=[{"name": "qwen4", "ctx": 32768}])
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (os.path.join(directory, f"Big-{i:05d}-of-00002.gguf") for i in (1, 2))
+            Path(first).write_bytes(gguf_model({**LLM_META, **split_meta(0, 2, 2)}, [("blk.0.attn_q.weight", 1024)]))
+            Path(second).write_bytes(gguf_model(split_meta(1, 2, 2), [("blk.1.attn_q.weight", 1024)]))
+            shards = [MappedModel(first, 1, None, True, ["mapped"], kind="LLM"),
+                      MappedModel(second, 1, None, True, ["mapped"], kind="model")]
+            v = build_view(ProcDetail(1, "lms", models=shards), 4096, 0, lms)
+            self.assertEqual((len(v.models), v.files[0].sources, v.n_ctx), (1, ["mapped", "api"], 32768))
+
+            _q1, q2 = self.write_qwen4_split(directory)
+            ple = MappedModel(q2, 1, None, True, ["mapped"], kind="per-layer embeddings")
+            v = build_view(ProcDetail(1, "lms", models=[ple]), 4096, 0, lms)
+            self.assertEqual((len(v.models), v.files[0].sources, v.n_ctx), (1, ["mapped", "api"], 32768))
+
+            solo = os.path.join(directory, "solo.gguf")
+            Path(solo).write_bytes(gguf_model(LLM_META, [("blk.0.attn_q.weight", 1024)]))
+            two = [MappedModel(solo, 1, None, True, ["mapped"], kind="LLM"), ple]
+            v = build_view(ProcDetail(1, "lms", models=two), 4096, 0, lms)
+            self.assertEqual(len(v.models), 2)  # one listed model, two loaded: no one-to-one match
+            self.assertFalse([f for f in v.files if "api" in f.sources])
+
+    def test_unreadable_split_metadata_is_a_note_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "bad-00001-of-00002.gguf")
+            Path(path).write_bytes(gguf_model({**LLM_META, "split.count": "two"}, [("blk.0.attn_q.weight", 1024)]))
+            v = build_view(ProcDetail(1, "llama-server.exe",
+                                      models=[MappedModel(path, 1024, None, True, ["mapped"])]), 4096, 0, None)
+        self.assertEqual(v.models, [])
+        self.assertIn("bad-00001-of-00002.gguf: the GGUF header could not be read (invalid split.count",
+                      " ".join(v.notes))
 
     def test_truncated_model_reports_error(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1694,6 +2040,39 @@ class ModelTests(unittest.TestCase):
             records = parse_load_log(str(path))
         self.assertEqual([(r.device, r.bytes, r.timestamp) for r in records], [("CPU", 10 * MiB, None)])
 
+    def test_long_unbroken_log_line_does_not_stall_the_parse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(
+                "load_tensors: CUDA0 model buffer size = 100 MiB\n" + "A" * 200_000 + "\n",
+                encoding="utf-8",
+            )
+            started = time.perf_counter()
+            records = parse_load_log(str(path))
+            elapsed = time.perf_counter() - started
+        self.assertEqual([(r.device, r.kind, r.bytes // MiB) for r in records], [("CUDA0", "weights", 100)])
+        self.assertLess(elapsed, 5.0)
+
+    def test_malformed_or_overflowing_buffer_sizes_are_skipped(self):
+        huge = "9" * 400
+        text = "\n".join([
+            "load_tensors: CUDA0 model buffer size = 100 MiB",
+            "load_tensors: CUDA0 KV buffer size = 1.2.3 MiB",
+            "load_tensors: CUDA0 KV buffer size = . MiB",
+            f"load_tensors: CUDA0 compute buffer size = {huge} MiB",
+            'msg="kv cache" device=CUDA0 size="1.2.3 MiB"',
+            f'msg="compute graph" device=CUDA0 size="{huge} GiB"',
+            'msg="compute graph" device=CUDA0 size="25 MiB"',
+        ]) + "\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(text, encoding="utf-8")
+            records = parse_load_log(str(path))
+        self.assertEqual([(r.device, r.kind, r.bytes // MiB) for r in records], [
+            ("CUDA0", "weights", 100),
+            ("CUDA0", "compute", 25),
+        ])
+
 
 def gguf(arch: str, **meta) -> GgufInfo:
     md = {"general.architecture": arch}
@@ -1703,6 +2082,347 @@ def gguf(arch: str, **meta) -> GgufInfo:
 
 
 LAYA = dict(block_count=30, context_length=8192, **{"decision.type": "laya", "attention.causal": False})
+
+
+def two_gpu_llama_collector() -> Collector:
+    """A llama-server split across two 32 GB Radeons (--tensor-split), beside an iGPU and a guessed owner."""
+    shown = Adapter(1, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    second = Adapter(2, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    igpu = Adapter(3, "Intel UHD Graphics 770", 0x8086, 128 * MiB, 16 * GiB, False)
+    guessed = Adapter(4, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    c = Collector.__new__(Collector)
+    c.adapter, c.adapters = shown, [shown, second, igpu, guessed]
+    c.gpu_index, c.scan_budget, c.host, c.host_status = 0, None, None, ""
+    c.nvml = Mock(ok=False)
+    c.adl, c.amdsmi = Mock(**{"sample.return_value": None}), Mock(**{"sample.return_value": None})
+    c.counters = Mock(host_procs={})
+    c.counters.sample.return_value = ({
+        1: {7: ProcGpu(dedicated=25 * GiB, shared=2 * GiB, committed=27 * GiB)},
+        2: {7: ProcGpu(dedicated=26 * GiB, shared=2 * GiB, committed=28 * GiB)},
+        3: {7: ProcGpu(dedicated=GiB, committed=GiB)},  # an iGPU's "dedicated" is system RAM
+        4: {7: ProcGpu(attributed=False, inferred=5 * GiB, inferred_by="order")},  # a guess, not measured
+    }, {1: AdapterGpu(dedicated=25 * GiB, shared=2 * GiB)})
+    c.inspector, c.prober = Mock(), Mock()
+    c.inspector.exclusive_ports.return_value = []  # PID 7 can be a real process with parents on Linux
+    c.inspector.get.return_value = ProcDetail(
+        7, "llama-server.exe", runtimes=["ggml"],
+        models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"], kind="LLM")])
+    c.prober.get.return_value = None
+    c.prober.locked_port.return_value = None
+    return c
+
+
+class MultiGpuWeightTests(unittest.TestCase):
+    """llama.cpp --tensor-split puts layers on several GPUs; one process then holds VRAM on each of them."""
+
+    def view(self, vram: int, other: int, others: int, cmdline: list[str] | None = None, unread: int = 0,
+             unknown: int = 0, **meta) -> LlmView:
+        model = gguf("qwen3", block_count=2, context_length=4096, **meta)
+        model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}  # 30 GiB of weights, more than one GPU holds
+        d = ProcDetail(7, "llama-server.exe", cmdline=cmdline or [],
+                       models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            return build_view(d, vram, 0, None, other_gpu_vram=other, other_gpus=others, unread_gpus=unread,
+                              unknown_gpus=unknown)
+
+    def test_weights_split_across_gpus_are_compared_with_vram_on_all_of_them(self):
+        v = self.view(25 * GiB, 26 * GiB, 1)
+        self.assertFalse([n for n in v.notes if "Weights need" in n])
+        self.assertIn("also holds 26.00 GB of VRAM on 1 other GPU", " ".join(v.notes))
+
+    def test_this_gpu_shows_an_estimated_share_of_the_split_weights(self):
+        v = self.view(25 * GiB, 26 * GiB, 1)
+        weights, rest = v.segments
+        self.assertEqual(weights.label, "weights, this GPU's share (est.)")
+        self.assertEqual(weights.bytes, 30 * GiB * 25 // 51)  # in proportion to its 25 of 51 GiB
+        self.assertEqual((rest.kind, rest.bytes), ("unknown", 25 * GiB - weights.bytes))
+        self.assertIn("this GPU's share in proportion to the process's VRAM on each GPU", " ".join(v.notes))
+
+    def test_single_device_launch_does_not_assign_weights_or_kv_to_unmatched_gpus(self):
+        main, peer = 24_805_130_240, 192_184_320  # R9700 pair, issue 173
+        for flags in (["-sm", "none", "-mg", "1"], ["--device", "ROCm1"]):
+            for held, other in ((main, peer), (peer, main)):
+                with self.subTest(flags=flags, held=held):
+                    v = self.view(held, other, 1, ["llama-server.exe", "-c", "8192", *flags],
+                                  **{"attention.head_count": 8, "attention.head_count_kv": 8,
+                                     "attention.key_length": 128, "attention.value_length": 128})
+                    self.assertEqual([(s.kind, s.bytes) for s in v.segments], [("unknown", held)])
+                    self.assertEqual(v.models[0].gpu_weight_bytes(), 30 * GiB)
+                    notes = " ".join(v.notes)
+                    self.assertIn(f"also holds {gb(other)} of VRAM on 1 other GPU", notes)
+                    self.assertIn("per-GPU weights and KV estimates are omitted", notes)
+                    self.assertNotIn("Weights need", notes)
+
+    def test_single_device_with_unread_peer_does_not_guess_placement(self):
+        cmd = ["llama-server.exe", "-dev", "ROCm1"]
+        v = self.view(183 * MiB, 0, 0, cmd, unread=1)
+        self.assertEqual([(s.kind, s.bytes) for s in v.segments], [("unknown", 183 * MiB)])
+        self.assertIn("not read", " ".join(v.notes))
+        v = self.view(30 * GiB, 0, 0, cmd)
+        self.assertEqual((v.segments[0].kind, v.segments[0].bytes), ("weights", 30 * GiB))
+
+    def test_final_multi_device_options_still_use_proportional_estimates(self):
+        v = self.view(25 * GiB, 26 * GiB, 1,
+                      ["llama-server.exe", "-sm", "none", "-dev", "ROCm1",
+                       "--split-mode=layer", "--device=ROCm1,ROCm0"])
+        self.assertEqual(v.segments[0].label, "weights, this GPU's share (est.)")
+
+    def test_kv_cache_is_shared_out_like_the_weights(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, ["llama-server.exe", "-c", "262144"],
+                      **{"attention.head_count": 8, "attention.head_count_kv": 8,
+                         "attention.key_length": 128, "attention.value_length": 128})  # 8 KiB a token: 2 GiB
+        weights, kv, rest = v.segments
+        self.assertEqual(kv.label, "KV cache (262,144 ctx, f16) est., this GPU's share")
+        self.assertEqual(kv.bytes, 2 * GiB * 25 // 51)
+        self.assertEqual((rest.kind, rest.bytes), ("runtime", 25 * GiB - weights.bytes - kv.bytes))
+
+    def test_weights_beyond_every_gpu_are_still_flagged(self):
+        v = self.view(10 * GiB, 10 * GiB, 1)
+        self.assertIn("Weights need ~30.00 GB but the process holds 20.00 GB of VRAM on 2 GPUs",
+                      " ".join(v.notes))
+        self.assertEqual(v.segments[0].bytes, 10 * GiB)  # a share never exceeds what this GPU holds
+
+    def test_one_gpu_keeps_the_old_check(self):
+        v = self.view(10 * GiB, 0, 0)
+        self.assertIn("Weights need ~30.00 GB but the process holds 10.00 GB of VRAM: ", " ".join(v.notes))
+        self.assertNotIn("also holds", " ".join(v.notes))
+
+    def test_collector_passes_measured_vram_of_the_same_pid_on_other_gpus(self):
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            two_gpu_llama_collector().sample()
+        self.assertEqual(view.call_args.args[1], 25 * GiB)
+        self.assertEqual((view.call_args.kwargs["other_gpu_vram"], view.call_args.kwargs["other_gpus"]),
+                         (26 * GiB, 1))
+        self.assertEqual(view.call_args.kwargs["unknown_gpus"], 1)  # the guessed owner: unknown, not zero
+
+    def test_integrated_gpu_is_left_out_on_both_sides(self):
+        # An iGPU's memory is system RAM: it is neither a peer of a discrete GPU nor split with them.
+        c = two_gpu_llama_collector()
+        c.adapter = c.adapters[2]  # the Intel UHD 770
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            c.sample()
+        self.assertEqual((view.call_args.kwargs["other_gpu_vram"], view.call_args.kwargs["other_gpus"]), (0, 0))
+
+    def test_linux_integrated_peer_is_known_by_its_drm_card(self):
+        # On Linux an Intel iGPU's adapter has no shared-memory size, so the Windows heuristic can't see it.
+        c = two_gpu_llama_collector()
+        linux_igpu = Adapter(5, "Intel UHD Graphics", 0x8086, 0, 0, False)
+        self.assertFalse(linux_igpu.integrated_gpu)
+        c.adapters.append(linux_igpu)
+        c._note_drm_cards([DrmCard(key=5, pdev="0000:00:02.0", sysfs="/x/card1/device", driver="i915",
+                                   vendor_id=0x8086, device_id=0xA782, name="Intel UHD Graphics", vram_total=0,
+                                   integrated=True, intel=True)], read=True)
+        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: ProcGpu(dedicated=26 * GiB)},
+                    4: {}, 5: {7: ProcGpu(dedicated=GiB)}}
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (26 * GiB, 1, 0, 0))
+
+    def test_gpus_whose_processes_are_not_read_are_counted_as_unread(self):
+        # Native Linux reads AMD and Intel processes (DRM fdinfo) only when one of those GPUs is shown.
+        c = two_gpu_llama_collector()
+        amd = DrmCard(key=2, pdev="0000:43:00.0", sysfs="/x/card2/device", driver="amdgpu", vendor_id=0x1002,
+                      device_id=0x7551, name="AMD Radeon AI PRO R9700", vram_total=32 * GiB, integrated=False)
+        c._note_drm_cards([amd], read=False)
+        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 4: {}}
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1, 0))
+
+    def test_unsampled_discrete_peers_are_counted_as_unread(self):
+        # WDDM with a TCC/MCDM peer, TCC selected, failed/empty PDH, missing/fallback Local Usage,
+        # or a peer absent from per_luid without a measured <1 MiB WDDM adapter total: unread, not empty.
+        c = two_gpu_llama_collector()
+        wddm_a, wddm_b, igpu = c.adapters[0], c.adapters[1], c.adapters[2]
+        tcc_peer = TccAdapter(10, "NVIDIA P102-100", 0x10DE, 10 * GiB, 0, False, (0x04, 0, 0), driver_model="TCC")
+        mcdm_peer = TccAdapter(11, "NVIDIA Compute", 0x10DE, 16 * GiB, 0, False, (0x05, 0, 0), driver_model="MCDM")
+
+        # Failed / empty PDH collect.
+        c.adapters = [wddm_a, wddm_b, igpu]
+        c.adapter = wddm_a
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({}, 1, 7, adapters={}), (0, 0, 1, 0))
+            # Adapter missing from per_luid with unknown or non-zero adapter dedicated total is unread.
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB)}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(), 2: AdapterGpu()}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=12 * GiB)}), (0, 0, 1, 0))
+            # Transient PDH Local Usage failure (only engine counters present while adapter shows VRAM used).
+            engine_only = ProcGpu(available={"engine"})
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {8: engine_only}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=12 * GiB)}), (0, 0, 1, 0))
+            # Only a measured <1 MiB adapter dedicated total proves an omitted WDDM peer is empty.
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=0.0)}), (0, 0, 0, 0))
+
+        # Non-WDDM backend does not assume an adapter omitted from per_luid is empty.
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+
+        # WDDM with TCC/MCDM peers: PDH never covers TCC/MCDM.
+        c.adapters = [wddm_a, tcc_peer, mcdm_peer, igpu]
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         10: AdapterGpu(dedicated=0.0)}), (0, 0, 2, 0))
+
+        # TCC as the selected GPU: TccCounters reads only its own adapter, so every discrete peer is unread.
+        c.adapters = [wddm_a, tcc_peer, mcdm_peer, igpu]
+        c.adapter = tcc_peer
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({10: {7: ProcGpu(dedicated=8 * GiB)}}, 10, 7,
+                                               adapters={10: AdapterGpu(dedicated=8 * GiB)}), (0, 0, 2, 0))
+
+        # Missing or fallback Local Usage counter on WDDM never treats peer as empty or budgets fallback bytes.
+        c.adapters = [wddm_a, wddm_b, igpu]
+        c.adapter = wddm_a
+        c.counters = SimpleNamespace(dedicated_counter_missing=True, fallback_counters=set())
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {}}, 1, 7,
+                                               adapters={2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+        c.counters = SimpleNamespace(dedicated_counter_missing=False, fallback_counters={"dedicated"})
+        fallback_peer = ProcGpu(available=set(), wddm_dedicated_usage=18 * GiB)
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7,
+                                               adapters={2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: fallback_peer}}, 1, 7), (0, 0, 0, 1))
+
+        # NVML process_status failure is unread; unresolved container host_procs on a peer is unknown.
+        c.counters = SimpleNamespace(process_status={2: "NVML compute process list failed"}, host_procs={})
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7), (0, 0, 1, 0))
+        c.counters = SimpleNamespace(process_status={}, host_procs={2: {99: ProcGpu(dedicated=10 * GiB)}})
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7), (0, 0, 0, 1))
+
+    def test_a_listed_peer_whose_vram_is_not_measured_is_unknown_not_absent(self):
+        # NVML can hide a process's memory, and DRM can't prove a client's buffers private: the process is
+        # listed on that GPU, so it may hold VRAM there. A measured 0 and an unlisted PID hold none.
+        c = two_gpu_llama_collector()
+        hidden = ProcGpu(attributed=False)
+        hidden.available.discard("dedicated")
+        for peer in (ProcGpu(attributed=False), hidden, ProcGpu(attributed=False, inferred=5 * GiB,
+                                                                   inferred_by="consistent")):
+            with self.subTest(peer=peer):
+                per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: peer}, 4: {}}
+                self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 0, 1))
+        no_dedicated = ProcGpu(dedicated=26 * GiB)
+        no_dedicated.available.discard("dedicated")
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: no_dedicated}, 4: {}}, 1, 7), (0, 0, 0, 1))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: ProcGpu()}, 4: {}}, 1, 7), (0, 0, 0, 0))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {8: ProcGpu(attributed=False)}, 4: {}}, 1, 7), (0, 0, 0, 0))
+
+    def test_unread_gpus_are_named_when_this_gpu_gets_a_share(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, unread=1)
+        self.assertIn("is not read while this GPU is shown, so it is unknown, not zero, and the weights check and "
+                      "this GPU's share leave it out.", " ".join(v.notes))
+
+    def test_unread_gpus_are_named_when_weights_do_not_fit(self):
+        v = self.view(10 * GiB, 0, 0, unread=1)
+        self.assertIn("This process's VRAM on 1 other GPU is not read while this GPU is shown",
+                      " ".join(v.notes))
+        self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unread=1).notes if "not read" in n])
+
+    def test_unknown_gpus_are_named_when_this_gpu_gets_a_share(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, unknown=1)
+        self.assertIn("This process's VRAM on 1 other GPU is not measured (the driver hides it, or its owner is not "
+                      "proven), so it is unknown, not zero, and the weights check and this GPU's share leave it "
+                      "out.", v.notes)
+
+    def test_unknown_gpus_are_named_when_weights_do_not_fit(self):
+        v = self.view(10 * GiB, 0, 0, unknown=2)
+        self.assertIn("This process's VRAM on 2 other GPUs is not measured (the driver hides it, or its owner is "
+                      "not proven), so it is unknown, not zero, and the weights check leaves it out.", v.notes)
+        self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unknown=1).notes if "not measured" in n])
+
+
+class SharedMemoryPressureTests(unittest.TestCase):
+    """Shared (system RAM) GPU memory is often pinned or host-visible buffers; only a nearly full GPU makes it
+    look like overflow."""
+
+    def shared_notes(self, shared: float = 2.54 * GiB, **device) -> list[str]:
+        v = build_view(ProcDetail(7, "llama-server.exe"), 25 * GiB, shared, None, **device)
+        return [n for n in v.notes if "shared gpu memory" in n.lower()]
+
+    def test_shared_memory_with_plenty_of_free_vram_is_a_plain_note(self):
+        (note,) = self.shared_notes(vram_free=6.8 * GiB, vram_total=32 * GiB)
+        self.assertFalse(note.startswith("!"))
+        self.assertIn("2.54 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
+        self.assertNotIn("unlikely", note.lower())
+        self.assertIn("pinned or host-visible buffers", note)
+        self.assertIn("counters cannot tell them apart", note)
+
+    def test_significant_shared_memory_with_more_than_ten_percent_free_explains_ambiguity(self):
+        # >10% free VRAM does not rule out overflow (for example a 12 GB allocation cannot fit in 6.8 GB free).
+        (note,) = self.shared_notes(shared=12 * GiB, vram_free=6.8 * GiB, vram_total=32 * GiB)
+        self.assertFalse(note.startswith("!"))
+        self.assertIn("12.00 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
+        self.assertNotIn("unlikely", note.lower())
+        self.assertIn("pinned or host-visible buffers", note)
+        self.assertIn("VRAM fallback", note)
+        self.assertIn("counters cannot tell them apart", note)
+
+    def test_shared_memory_on_a_nearly_full_gpu_is_a_warning(self):
+        (note,) = self.shared_notes(vram_free=GiB, vram_total=32 * GiB)
+        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe) with "
+                                        "1.00 GB of VRAM free"), note)
+        self.assertNotIn("full VRAM", note)
+        self.assertIn("pinned or host-visible buffers", note)
+
+    def test_unknown_free_vram_keeps_the_warning(self):
+        (note,) = self.shared_notes()
+        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe). "), note)
+        self.assertIn("pinned or host-visible buffers", note)
+
+    def test_small_shared_memory_needs_no_note(self):
+        self.assertEqual(self.shared_notes(100 * MiB, vram_free=GiB, vram_total=32 * GiB), [])
+
+    def test_snapshot_pressure_follows_free_vram(self):
+        s = snapshot()  # 16 GiB card
+        for used, free, pressure in ((10 * GiB, 6 * GiB, False), (15 * GiB, GiB, True), (None, None, True)):
+            with self.subTest(used=used):
+                s.vram_used = used
+                self.assertEqual((s.vram_free, s.vram_pressure), (free, pressure))
+
+    def test_snapshot_free_vram_uses_nvml_free_where_nvml_reports_memory(self):
+        s = snapshot()
+        s.backend = "nvml"
+        self.assertIsNone(s.vram_free)  # NVML's used can include reserved memory: never derive free from it
+        s.nv = SimpleNamespace(source="NVML", mem_free=5 * GiB)
+        self.assertEqual(s.vram_free, 5 * GiB)
+
+    def test_c2c_keeps_local_budget_peer_and_counter_requirements(self):
+        c = two_gpu_llama_collector()
+        c.adapter = c.adapters[0] = TccAdapter(123, "Compute", 0x10de, 32 * GiB, 0, False,
+                                              (6, 0, 0), 9, "MCDM")
+        c.adapter.luid = 1
+        nv = NvDevice(index=1, pci_bus="00000009:06:00.0", driver_model="MCDM")
+        c.nvml = Mock(ok=True, driver="", cuda_version="")
+        c.nvml.sample.return_value = [nv]
+        c.nvml.c2c_enabled.return_value = True
+        with patch("gputaskman.collector.BACKEND", "wddm"), patch("sys.platform", "win32"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            s = c.sample()
+            self.assertEqual(view.call_args.args[1:3], (25 * GiB, 0))
+            self.assertEqual(view.call_args.kwargs["other_gpu_vram"], 26 * GiB)
+            self.assertEqual(view.call_args.kwargs["unknown_gpus"], 1)
+            self.assertEqual(vram_tail(s), (7 * GiB, 2 * GiB))
+            view.reset_mock()
+            c.counters.sample.return_value[0][1][7].available.discard("shared")
+            c.sample()
+            view.assert_not_called()
+
+    def test_collector_passes_free_vram_of_the_shown_gpu(self):
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            two_gpu_llama_collector().sample()
+        self.assertEqual((view.call_args.kwargs["vram_free"], view.call_args.kwargs["vram_total"]),
+                         (7 * GiB, 32 * GiB))
 
 
 class IdentityTests(unittest.TestCase):
@@ -1873,6 +2593,27 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(store_name(str(Path(root, "blobs", f"sha256-{digest}"))), "mixed:latest")
             self.assertEqual(set(ollama_names(root)), {digest})
 
+    def test_lmstudio_dirs_ignores_non_string_or_blank_downloads_folder(self):
+        import gputaskman.stores as stores
+
+        for bad in (123, True, ["not", "a", "path"], {"path": "/models"}, "   "):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as home:
+                settings = Path(home, ".lmstudio", "settings.json")
+                settings.parent.mkdir(parents=True)
+                settings.write_text(json.dumps({"downloadsFolder": bad}), encoding="utf-8")
+                with patch("os.path.expanduser", return_value=home), patch.object(stores, "_lms_cache", None):
+                    dirs = stores.lmstudio_dirs()
+                expected = [
+                    os.path.normcase(os.path.abspath(os.path.join(home, ".lmstudio", "models"))),
+                    os.path.normcase(os.path.abspath(os.path.join(home, ".cache", "lm-studio", "models"))),
+                ]
+                self.assertEqual(dirs, expected)
+
+    def test_store_name_matches_filesystem_root_lmstudio_dir(self):
+        fs_root = os.path.abspath(os.sep)
+        path = os.path.join(fs_root, "lmstudio-community", "Qwen3-GGUF", "Qwen3-Q4_K_M.gguf")
+        self.assertEqual(store_name(path, [os.path.normcase(fs_root)]), "lmstudio-community/Qwen3-GGUF")
+
     def test_runtime_api_normalization(self):
         v1 = {"models": [
             {"type": "decision", "key": "laya", "decision_type": "laya", "quantization": {"name": "Q8_0"},
@@ -1936,6 +2677,18 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(server.models, [])
         self.assertEqual((server.slots_total, server.slots_busy, server.requests_running), (None, None, None))
 
+    def test_deeply_nested_json_reply_does_not_stop_probe(self):
+        # raised by hand: the real depth limit varies with Python version and stack size
+        with (patch("gputaskman.llm._opener.open") as opened,
+              patch("gputaskman.llm.json.loads", side_effect=RecursionError)):
+            reply = opened.return_value.__enter__.return_value
+            reply.status, reply.read.return_value = 200, b"[[]]"
+            self.assertIsNone(_get("http://127.0.0.1:8080/props"))
+        nested = Mock()  # can be shallow enough to parse, but too deep for str()
+        nested.__str__ = Mock(side_effect=RecursionError)
+        with patch("gputaskman.llm._get", side_effect=[{"model_path": None, "build_info": nested}, {}, None, None]):
+            self.assertEqual(probe_server(8080).kind, "llama-server")
+
     def test_llama_server_slots_require_complete_boolean_statuses(self):
         props = {"model_path": None, "total_slots": 8}
         cases = (
@@ -1970,6 +2723,10 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(api_key(["llama-server", "--api-key-file", path, "--api-key", "abc"]), "abc")
         self.assertEqual(redact_cmdline(["llama-server", "--api-key", "abc", "--api-key-file=/k", "--port", "8080"]),
                          ["llama-server", "--api-key", "***", "--api-key-file=***", "--port", "8080"])
+        self.assertEqual(redact_cmdline(["vllm", "serve", "m", "--api_key", "abc", "--api_key=def",
+                                         "--api_key_file", "/k1", "--api_key_file=/k2"]),
+                         ["vllm", "serve", "m", "--api_key", "***", "--api_key=***",
+                          "--api_key_file", "***", "--api_key_file=***"])
         self.assertNotIn("api_key", str(parse_flags(["--api-key", "abc"])))
 
     def test_llama_server_with_api_key(self):
@@ -2244,6 +3001,83 @@ class IdentityTests(unittest.TestCase):
         self.assertTrue(inspector.needs_scan(ProcDetail(1, maps_time=now - 200, scan_mem=GiB), GiB, now))
         self.assertFalse(inspector.needs_scan(ProcDetail(1, access_denied=True), GiB, now))
 
+    def test_proc_inspector_keeps_readable_fields_on_partial_access_denied(self):
+        class OtherUserProc:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def name(self):
+                return "ollama"
+
+            def exe(self):
+                raise psutil.AccessDenied(self.pid)
+
+            def cmdline(self):
+                return ["ollama", "runner", "--ctx-size", "8192"]
+
+            def create_time(self):
+                return 1700000123.5
+
+        class ElevatedWindowsProc:
+            def __init__(self, pid):
+                self.pid = pid
+
+            def name(self):
+                return "llama-server.exe"
+
+            def exe(self):
+                return r"C:\tools\llama-server.exe"
+
+            def cmdline(self):
+                raise psutil.AccessDenied(self.pid)
+
+            def create_time(self):
+                return 1700000456.25
+
+        class GoneProc:
+            def __init__(self, pid):
+                self.pid = pid
+                self.calls = []
+
+            def name(self):
+                return "exited"
+
+            def exe(self):
+                self.calls.append("exe")
+                raise psutil.NoSuchProcess(self.pid)
+
+            def cmdline(self):
+                self.calls.append("cmdline")
+                return ["should-not-run"]
+
+            def create_time(self):
+                self.calls.append("create_time")
+                return 1.0
+
+        with patch("gputaskman.procinfo.psutil.Process", OtherUserProc):
+            d = ProcInspector._new(4242)
+        self.assertEqual(d.name, "ollama")
+        self.assertEqual(d.exe, "")
+        self.assertEqual(d.cmdline, ["ollama", "runner", "--ctx-size", "8192"])
+        self.assertEqual(d.create_time, 1700000123.5)
+        self.assertTrue(d.access_denied)
+
+        with patch("gputaskman.procinfo.psutil.Process", ElevatedWindowsProc):
+            d = ProcInspector._new(4243)
+        self.assertEqual(d.name, "llama-server.exe")
+        self.assertEqual(d.exe, r"C:\tools\llama-server.exe")
+        self.assertEqual(d.cmdline, [])
+        self.assertEqual(d.create_time, 1700000456.25)
+        self.assertTrue(d.access_denied)
+
+        gone = GoneProc(4244)
+        with patch("gputaskman.procinfo.psutil.Process", return_value=gone):
+            d = ProcInspector._new(4244)
+        self.assertEqual(gone.calls, ["exe"])
+        self.assertEqual(d.cmdline, [])
+        self.assertEqual(d.create_time, 0.0)
+        self.assertTrue(d.access_denied)
+
     def test_decision_model_has_no_kv_cache_and_api_evidence(self):
         laya = gguf("modern-bert", **LAYA)
         path = os.path.abspath("laya.gguf")  # mapped paths are absolute; a relative API path is tested elsewhere
@@ -2305,9 +3139,11 @@ class IdentityTests(unittest.TestCase):
         self.assertFalse(any("Vulkan0" in s.label for s in view.segments))
         s = snapshot()
         s.procs[0] = ProcRow(detail.pid, detail.name, classify(detail, {}), ProcGpu(dedicated=20 * MiB), detail, view)
-        event = to_dict(s)["processes"][0]["llm"]["log_history"][0]
-        self.assertEqual(event, {"device": "Vulkan0", "kind": "weights", "bytes": 10 * MiB,
-                                 "timestamp": "2026-01-02T10:00:00Z", "timestamp_issue": None})
+        history = to_dict(s)["processes"][0]["llm"]["log_history"]
+        self.assertEqual(history[0], {"device": "Vulkan0", "tier": "gpu", "kind": "weights", "bytes": 10 * MiB,
+                                      "timestamp": "2026-01-02T10:00:00Z", "timestamp_issue": None})
+        self.assertEqual(history[1], {"device": "Vulkan_Host", "tier": "host", "kind": "weights", "bytes": 3 * MiB,
+                                      "timestamp": "2026-01-02T10:00:01Z", "timestamp_issue": None})
 
     def test_untimestamped_load_log_is_not_attributed_to_current_process(self):
         detail = ProcDetail(5, "llama-server.exe",
@@ -2514,6 +3350,15 @@ class LlmWantedTests(unittest.TestCase):
 
 
 class UiTests(unittest.IsolatedAsyncioTestCase):
+    def test_ai_video_kind_label_uses_both_kind_colors(self):
+        label = kind_label("AI+video")
+        self.assertEqual(label.plain, "AI+video")
+        colors = {label.plain[span.start:span.end]: span.style for span in label.spans}
+        self.assertEqual(colors, {"AI": "medium_purple1", "+": "grey62", "video": "yellow"})
+        colors = {kind_label("compute+3D/game").plain[s.start:s.end]: s.style for s in kind_label("compute+3D/game").spans}
+        self.assertEqual(colors, {"compute": "orange3", "+": "grey62", "3D/game": "green3"})
+        self.assertEqual(kind_label("AI+mystery").style, "")
+
     def setUp(self):
         # These snapshots are NVIDIA/WDDM ones: render them with that backend's charts on every OS (macOS too).
         backend = patch("gputaskman.app.BACKEND", "wddm")
@@ -2556,6 +3401,64 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("llama-server (runtime-reported): requests running 0, waiting 0, "
                               "KV-cache pool 0.0%", text)
                 self.assertIn("not of GPU memory", text)
+
+    async def test_shared_memory_is_red_only_when_vram_is_nearly_full(self):
+        for used, c2c, red in ((10 * GiB, None, False), (15 * GiB, False, True), (15 * GiB, True, False)):
+            with self.subTest(used=used, c2c=c2c), patch.object(GpuTaskManager, "poll"):
+                snap = snapshot()
+                snap.vram_used = used
+                snap.c2c_enabled, snap.shared_is_spill = c2c, not c2c
+                app = GpuTaskManager()
+                app.selected_key = "10"
+                async with app.run_test(size=(180, 50)) as pilot:
+                    app.apply(snap)
+                    await pilot.pause()
+                    cell = app.query_one("#procs").get_cell("10", "Shared")
+                    header = app.query_one("#inspector", Static).content.renderables[0]
+                    self.assertEqual(cell.plain, "1.00 GB")
+                    if c2c:
+                        output = io.StringIO()
+                        Console(file=output, width=180).print(app.render_device(snap))
+                        self.assertIn("NVLink-C2C", output.getvalue())
+                    self.assertEqual(cell.style == "bold red", red)
+                    self.assertEqual(any(span.style == "bold red" for span in header.spans), red)
+
+    async def test_inspector_model_table_labels_gpu_weight_estimates(self):
+        model = gguf("qwen3", block_count=2, context_length=4096)
+        model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}
+        for other, flags, expected in ((0, [], "on GPU (est)"), (26 * GiB, [], "all GPUs (est)"),
+                                       (26 * GiB, ["--split-mode=none"], "model estimate")):
+            with self.subTest(other=other, flags=flags), patch.object(GpuTaskManager, "poll"), \
+                    patch("gputaskman.llm.read_gguf", return_value=model):
+                snap = snapshot()
+                row = snap.procs[0]
+                row.gpu.dedicated = 25 * GiB
+                row.detail = ProcDetail(10, "llama-server.exe", cmdline=["llama-server.exe", *flags],
+                                        models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
+                row.llm = build_view(row.detail, 25 * GiB, 0, None, other_gpu_vram=other,
+                                     other_gpus=1 if other else 0)
+                app = GpuTaskManager()
+                app.selected_key = "10"
+                async with app.run_test(size=(180, 50)) as pilot:
+                    app.apply(snap)
+                    await pilot.pause()
+                    renderables = app.query_one("#inspector", Static).content.renderables
+                    tables = [r for r in renderables if hasattr(r, "columns")]
+                    headers = [c.header for c in tables[0].columns]
+                    self.assertIn(expected, headers)
+                    text = "\n".join(str(r) for r in renderables if not hasattr(r, "columns"))
+                    if flags:
+                        self.assertIn("VRAM breakdown unknown", text)
+                        self.assertNotIn("this GPU's share", text)
+                        saved = next(p for p in to_dict(snap)["processes"] if p["pid"] == row.pid)
+                        self.assertEqual(saved["vram_bytes"], 25 * GiB)
+                        self.assertEqual([(s["kind"], s["bytes"]) for s in saved["llm"]["segments"]],
+                                         [("unknown", 25 * GiB)])
+                    elif other:
+                        self.assertIn("this GPU's share (est.)", text)
+                        self.assertNotIn("on GPU (est)", headers)
+                    else:
+                        self.assertNotIn("all GPUs (est)", headers)
 
     async def test_inspector_displays_buffer_values_only_in_log_history(self):
         snap = snapshot()
@@ -2865,6 +3768,16 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 app.hist_clock.clear()
                 self.assertEqual(app.chart_series(index, None)[1], 1)
 
+    async def test_chart_selection_changed_after_shutdown_is_ignored(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(117, 59)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+            event = SimpleNamespace(select=SimpleNamespace(id="chart-mode"),
+                                    value=app.CHARTS.index("SM clock"))
+            app.on_select_changed(event)
+
     async def test_intel_gt_clock_labels_update_with_selected_gpu(self):
         with patch.object(GpuTaskManager, "poll"):
             app = GpuTaskManager()
@@ -2998,7 +3911,9 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 app.apply_all([first, second])
                 await pilot.pause()
                 table = app.query_one("#procs")
-                self.assertEqual(table.row_count, 4)
+                self.assertEqual(table.row_count, 5)  # GPU 1 adds an unattributed row: 10 GB used, 5 GB measured
+                self.assertEqual(table.get_cell("~summary-1-0", "GPU").plain, "1")
+                self.assertEqual(table.get_cell("~summary-1-0", "VRAM").plain, "5.00 GB")
                 self.assertEqual(table.get_cell("0:10", "GPU").plain, "0")
                 self.assertEqual(table.get_cell("1:10", "GPU").plain, "1")
                 self.assertEqual(table.get_cell("1:10", "VRAM").plain, "3.00 GB")
@@ -3126,6 +4041,23 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertGreaterEqual(note.region.height, 2)
                 self.assertIn("0–200 W", str(app.query_one("#chart-note", Static).content))
 
+    async def test_inspector_bar_follows_a_resize_while_paused(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                await pilot.press("p")
+                for width, bar_width in ((80, 72), (180, 100), (60, 52)):
+                    with self.subTest(width=width):
+                        await pilot.resize_terminal(width, 50)
+                        await pilot.pause()
+                        bar = next(line for line in app.query_one("#inspector", Static).content.renderables
+                                   if getattr(line, "plain", "") and set(line.plain) <= {"█", "░"})
+                        self.assertEqual(len(bar.plain), bar_width)
+                        self.assertTrue(app.paused)
+
     async def test_all_charts_work_without_nvml_or_vram_capacity(self):
         with patch.object(GpuTaskManager, "poll"):
             app = GpuTaskManager()
@@ -3195,6 +4127,42 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("path-arg (not proven loaded)", text)
                 self.assertNotIn("on GPU (est)", text)
 
+    async def test_hidden_unmeasured_memory_is_distinct_from_measured_zero(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(220, 50)) as pilot:
+                for available, expected in (({"engines"}, "N/A"), ({"dedicated", "engines"}, "0 MB")):
+                    s = snapshot()
+                    gpu = ProcGpu(available=available, engines={"compute": 0.5})
+                    s.procs.append(ProcRow(30, "tiny.exe", "graphics", gpu, ProcDetail(30, "tiny.exe")))
+                    app.apply(s)
+                    await pilot.pause()
+                    self.assertEqual(app.query_one("#procs").get_row("~summary-0-0")[4].plain, expected)
+
+    async def test_summary_rows_explain_hidden_and_unowned_vram(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(220, 50)) as pilot:
+                s = snapshot()
+                s.vram_used = 11 * GiB
+                s.procs.append(ProcRow(30, "tiny.exe", "graphics", ProcGpu(dedicated=8 * MiB), ProcDetail(30, "tiny.exe")))
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertEqual(table.row_count, 4)
+                hidden, unowned = table.get_row("~summary-0-0"), table.get_row("~summary-0-1")
+                self.assertEqual(hidden[1].plain, "1 small process (hidden)")
+                self.assertEqual(hidden[4].plain, gb(8 * MiB))
+                self.assertEqual(unowned[1].plain, "unattributed (no owner)")
+                self.assertEqual(unowned[4].plain, gb(GiB - 8 * MiB))
+                await pilot.press("a")
+                await pilot.pause()
+                self.assertEqual(table.row_count, 4)  # tiny.exe is listed; only the unowned row remains
+                self.assertEqual(table.get_row("~summary-0-0")[1].plain, "unattributed (no owner)")
+                await pilot.press("down", "down", "down")
+                await pilot.pause()
+                self.assertIsNone(app.selected_pid)
+
     async def test_navigation_sort_pause_and_help(self):
         with patch.object(GpuTaskManager, "poll"):
             app = GpuTaskManager()
@@ -3220,6 +4188,262 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(app.screen_stack), 1)
                 self.assertFalse(app.paused)
 
+    async def test_sort_header_marks_the_active_column(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 42)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                table = app.query_one("#procs")
+
+                def underlined():
+                    return [k for k, c in table.columns.items()
+                            if c.label.plain == k and c.label.style == "underline"]
+
+                self.assertEqual(underlined(), ["VRAM"])
+                for sort_name, column in GpuTaskManager.SORT_COLUMNS.items():
+                    if column not in table.columns:
+                        continue
+                    self.assertEqual(underlined(), [column])
+                    self.assertEqual(table.border_subtitle.split("  ·")[0], f"sort: {sort_name}")
+                    await pilot.press("s")
+                    await pilot.pause()
+                self.assertEqual(app.sort_idx, 0)
+                self.assertEqual(underlined(), ["VRAM"])
+
+    async def test_every_column_header_is_clickable_for_sorting(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                table = app.query_one("#procs")
+                sort_names = [name for name, _ in app.sorts]
+                column_sorts = {col: name for name, col in GpuTaskManager.SORT_COLUMNS.items()
+                                if name in sort_names and col in table.columns}
+                self.assertEqual(set(table.columns), set(column_sorts))
+                for column, sort_name in column_sorts.items():
+                    x = 0
+                    for col in table.ordered_columns:
+                        if col.key.value == column:
+                            break
+                        x += col.get_render_width(table)
+                    await pilot.click("#procs", offset=(x + 1, 0))
+                    await pilot.pause()
+                    self.assertEqual(app.sorts[app.sort_idx][0], sort_name)
+                    self.assertEqual(table.border_subtitle.split("  ·")[0], f"sort: {sort_name}")
+                    self.assertEqual(
+                        [k for k, c in table.columns.items()
+                         if c.label.plain == k and c.label.style == "underline"],
+                        [column],
+                    )
+
+    async def test_s_cycles_left_to_right_starting_from_vram(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                s1, s2 = snapshot(), snapshot()
+                app.apply_all([s1, s2])
+                await pilot.pause()
+                expected = [name for name, _ in app.sorts]
+                self.assertEqual(expected[:4], ["VRAM", "Shared", "paged", "GPU%"])
+                seen = []
+                for _ in expected:
+                    seen.append(app.sorts[app.sort_idx][0])
+                    await pilot.press("s")
+                    await pilot.pause()
+                self.assertEqual(seen, expected)
+                self.assertEqual(app.sort_idx, 0)
+                self.assertEqual(app.sorts[app.sort_idx][0], "VRAM")
+
+    async def test_refresh_keeps_horizontal_scroll(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(80, 30)) as pilot:
+                s = snapshot()
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertGreater(table.max_scroll_x, 30)
+                table.scroll_to(x=30, animate=False, force=True)
+                await pilot.pause()
+                self.assertEqual(table.scroll_x, 30)
+                app.apply(s)
+                await pilot.pause()
+                self.assertEqual(table.scroll_x, 30)
+                app.render_table(s)
+                await pilot.pause()
+                self.assertEqual(table.scroll_x, 30)
+
+    async def test_s_scrolls_the_active_column_into_view(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(80, 30)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertGreater(table.max_scroll_x, 0)
+                for _ in app.sorts:
+                    await pilot.press("s")
+                    await pilot.pause()
+                    column = GpuTaskManager.SORT_COLUMNS[app.sorts[app.sort_idx][0]]
+                    key = next((key for key in table.columns if str(key.value) == column), None)
+                    self.assertIsNotNone(key, column)
+                    region = table._get_column_region(table.get_column_index(key))
+                    viewport = table.scrollable_content_region.width
+                    self.assertGreaterEqual(region.x, table.scroll_x, column)
+                    self.assertLessEqual(region.x + region.width, table.scroll_x + viewport, column)
+                self.assertEqual(app.sorts[app.sort_idx][0], "VRAM")
+
+    async def test_clicking_the_sorted_column_reverses_the_order(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                s = snapshot()
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+
+                async def click(column):
+                    x = 0
+                    for col in table.ordered_columns:
+                        if col.key.value == column:
+                            break
+                        x += col.get_render_width(table)
+                    await pilot.click("#procs", offset=(x + 1, 0))
+                    await pilot.pause()
+
+                await click("Process")
+                self.assertEqual(app.sorts[app.sort_idx][0], "name")
+                self.assertFalse(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [20, 10])
+                await click("Process")
+                self.assertTrue(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 20])
+
+                await click("PID")
+                self.assertEqual(app.sorts[app.sort_idx][0], "PID")
+                self.assertFalse(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 20])
+                await click("PID")
+                self.assertTrue(app.sort_reverse)
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [20, 10])
+
+                await pilot.press("s")
+                await pilot.pause()
+                self.assertEqual(app.sorts[app.sort_idx][0], "name")
+                self.assertFalse(app.sort_reverse)
+
+    async def test_multi_gpu_column_header_is_clickable_for_sorting(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                s1, s2 = snapshot(), snapshot()
+                s2.procs[0].gpu.dedicated = 4 * GiB
+                app.apply_all([s1, s2])
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertIn("GPU", table.columns)
+                x = sum(col.get_render_width(table) for col in table.ordered_columns
+                        if col.key.value != "GPU")
+                await pilot.click("#procs", offset=(x + 1, 0))
+                await pilot.pause()
+                self.assertEqual(app.sorts[app.sort_idx][0], "GPU")
+                self.assertEqual(table.border_subtitle.split("  ·")[0], "sort: GPU")
+                self.assertEqual(
+                    [k for k, c in table.columns.items()
+                     if c.label.plain == k and c.label.style == "underline"],
+                    ["GPU"],
+                )
+                await pilot.click("#procs", offset=(x + 1, 0))
+                await pilot.pause()
+                self.assertTrue(app.sort_reverse)
+                app.apply(s1)
+                await pilot.pause()
+                self.assertNotIn("GPU", table.columns)
+                self.assertEqual(app.sorts[app.sort_idx][0], "VRAM")
+                self.assertFalse(app.sort_reverse)
+                self.assertEqual(table.columns["VRAM"].label.style, "underline")
+                await pilot.press("s")
+                await pilot.pause()
+                self.assertEqual(app.sorts[app.sort_idx][0], "Shared")
+
+    async def test_multi_gpu_sort_preserves_direction_and_keeps_unknowns_last(self):
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(200, 42)) as pilot:
+                first, second = snapshot(), snapshot()
+                first.procs[0].gpu.available.remove("engine")
+                second.procs[0].gpu.engines["copy"] = 20
+                app.apply(first)
+                await pilot.pause()
+                table = app.query_one("#procs")
+                await pilot.press("s", "s", "s")
+                await pilot.pause()
+                app.sort_reverse = True
+                app.apply_all([first, second])
+                await pilot.pause()
+                self.assertEqual([cell.plain for cell in table.get_column("GPU%")][:4],
+                                 ["", "", "20", "n/a"])
+                app.sort_idx = next(i for i, (name, _) in enumerate(app.sorts) if name == "PID")
+                app.apply(first)
+                await pilot.pause()
+                self.assertEqual(table.columns["PID"].label.style, "underline")
+                self.assertTrue(app.sort_reverse)
+
+    async def test_unknowns_follow_zero_in_both_sort_directions(self):
+        app = GpuTaskManager()
+        app.show_all = True
+        s = snapshot()
+        s.procs = [
+            ProcRow(1, "", "", ProcGpu(available=set()), ProcDetail(1, "")),
+            ProcRow(2, "alpha", "browser", ProcGpu(), ProcDetail(2, "alpha", runtimes=["cuda"])),
+            ProcRow(3, "zulu", "video", ProcGpu(dedicated=1, shared=1, committed=3,
+                    engines={"compute": 1, "copy": 1, "decode": 1}), ProcDetail(3, "zulu", runtimes=["onnx"])),
+        ]
+        for index, (name, _) in enumerate(app.sorts):
+            if name in ("PID", "GPU", "RAM", "CPU%"):
+                continue
+            app.sort_idx = index
+            text = name in ("name", "Kind", "Runtime", "inside")
+            for reverse in (False, True):
+                with self.subTest(name=name, reverse=reverse):
+                    app.sort_reverse = reverse
+                    expected = [2, 3, 1] if text != reverse else [3, 2, 1]
+                    self.assertEqual([r.pid for r in app.visible_rows(s)], expected)
+
+    async def test_added_sort_keys_order_values_and_rank_unknowns_last(self):
+        def make(pid, name, kind, engines=None, available=None, runtimes=()):
+            gpu = ProcGpu(dedicated=GiB)
+            if engines is not None:
+                gpu.engines.update(engines)
+            if available is not None:
+                gpu.available = set(available)
+            return ProcRow(pid, name, kind, gpu, ProcDetail(pid, name, runtimes=list(runtimes)))
+
+        with patch("gputaskman.app.BACKEND", "wddm"):
+            app = GpuTaskManager()
+            s = snapshot()
+            zero = make(1, "zero", "LLM", engines={})
+            high = make(2, "high", "video", engines={"compute": 60, "copy": 90, "decode": 80},
+                        runtimes=["onnx"])
+            low = make(3, "low", "compositor", engines={"3d": 5, "copy": 10, "encode": 5},
+                       runtimes=["cuda"])
+            unknown = make(4, "unknown", "other", engines={"copy": 100},
+                           available={"dedicated", "shared", "committed"})
+            s.procs = [unknown, low, zero, high]
+
+            def order(name):
+                app.sort_idx = next(i for i, (key, _) in enumerate(app.sorts) if key == name)
+                return [r.pid for r in app.visible_rows(s)]
+
+            for key in ("3D", "Copy", "Video"):
+                self.assertEqual(order(key), [2, 3, 1, 4], key)
+            self.assertEqual(order("PID"), [1, 2, 3, 4])
+            self.assertEqual(order("Kind"), [3, 1, 4, 2])
+            self.assertEqual(order("Runtime"), [3, 2, 4, 1])
+            self.assertEqual(order("inside"), [3, 2, 4, 1])
+
 
 
 class ExplainTests(unittest.TestCase):
@@ -3244,6 +4468,633 @@ class ExplainTests(unittest.TestCase):
                         self.assertNotIn(windows_only, text)
 
 
+def stat_denied_at(path):
+    """Deny stat for this path. Windows may hand the same file back under another spelling."""
+    real_stat = os.stat
+    denied = os.path.normcase(os.path.normpath(os.fspath(path)))
+    tail = os.path.normcase(os.path.join(path.parent.name, path.name))
+
+    def stat_with_denial(candidate, *args, **kwargs):
+        if isinstance(candidate, (str, os.PathLike)):
+            text = os.path.normcase(os.path.normpath(os.fspath(candidate)))
+            if text == denied or text.endswith(os.sep + tail):
+                raise PermissionError(os.fspath(candidate))
+        return real_stat(candidate, *args, **kwargs)
+
+    return patch("gputaskman.procinfo.os.stat", new=stat_with_denial)
+
+
+class MlxModelTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.blob = b"\0" * (4 * MiB)
+
+    def scan(self, detail, maps):
+        with patch("gputaskman.procinfo._memory_maps", return_value=list(maps)), \
+                patch("gputaskman.procinfo.read_gguf") as header:
+            ProcInspector().scan(detail)
+        header.assert_not_called()
+        return detail
+
+    def test_mapped_weights_are_named_from_the_folder_and_a_repo_id_confirms_them(self):
+        folder = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        shard = folder / "model-00001-of-00002.safetensors"
+        weights.write_bytes(self.blob)
+        shard.write_bytes(self.blob)
+        lib = self.root / "libmlx.dylib"
+        detail = ProcDetail(123, "python3", exe=str(self.root / "python3"), cmdline=[
+            "python3", "-u", "-m", "mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=10),
+                               SimpleNamespace(path=str(shard), rss=0),
+                               SimpleNamespace(path=str(lib), rss=0)])
+        self.assertEqual(detail.runtimes, ["MLX"])
+        self.assertEqual(detail.mlx_arg, "")
+        self.assertEqual(len(detail.models), 2)
+        for model in detail.models:
+            self.assertEqual(model.store_name, "mlx-community/Tiny")
+            self.assertEqual(model.sources, ["mapped", "cmdline"])
+            self.assertEqual(model.evidence, "confirmed (mapped+cmdline)")
+            self.assertEqual((model.kind, model.kind_hint, model.gguf), ("", "", False))
+        self.assertEqual(classify(detail, {}), "AI")
+        view = build_view(detail, 0, 0, None)
+        self.assertEqual([f.store_name for f in view.other_files], ["mlx-community/Tiny", "mlx-community/Tiny"])
+        self.assertEqual(view.models, [])
+        self.assertFalse(any(seg.kind == "weights" for seg in view.segments))
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail, view)
+        self.assertEqual(row.inside, "mlx-community/Tiny")
+        s = snapshot()
+        s.procs[0] = row
+        data = to_dict(s)["processes"][0]
+        self.assertNotIn("mlx_model", data)
+        text = to_text(s)
+        self.assertIn("confirmed (mapped+cmdline)", text)
+        self.assertNotIn("launch arg:", text)
+        from gputaskman.replay import _model_label
+        self.assertEqual(_model_label(data), "mlx-community/Tiny")
+
+    def test_model_directory_names_the_mapped_file_it_contains(self):
+        folder = self.root / "Llama-3.2-1B-4bit"
+        folder.mkdir()
+        weights = folder / "weights.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", f"--model={folder}"])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=4)])
+        self.assertEqual(detail.models[0].store_name, "Llama-3.2-1B-4bit")
+        self.assertEqual(detail.models[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(detail.mlx_arg, "")
+        named_file = folder / "model.safetensors"
+        named_file.write_bytes(self.blob)
+        named = ProcDetail(123, "mlx_lm.server", cmdline=["mlx_lm.server", "--model", str(named_file)])
+        self.scan(named, [])
+        self.assertEqual(named.models[0].store_name, "Llama-3.2-1B-4bit")
+        self.assertEqual(named.models[0].sources, ["cmdline"])
+        self.assertEqual(named.models[0].evidence, "launch arg")
+        self.assertIsNone(named.models[0].resident)
+        self.assertEqual(named.mlx_arg, "")
+
+    def test_a_parent_directory_does_not_claim_the_models_inside_it(self):
+        folder = self.root / "models" / "Llama-3.2-1B-4bit"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", str(self.root / "models")])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.models[0].store_name, "Llama-3.2-1B-4bit")
+        self.assertEqual(detail.mlx_arg, "models")
+
+    def test_same_basename_in_another_repository_does_not_identify_weights(self):
+        from gputaskman.stores import hf_weight_name
+
+        repo = self.root / "hub" / "models--org--Tiny"
+        snap = repo / "snapshots" / "rev"
+        snap.mkdir(parents=True)
+        other = repo.parent / "models--org--Other" / "blobs" / "abc123"
+        blob = repo / "blobs" / other.name
+        for path in (other, blob):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(self.blob)
+        (snap / "model.safetensors").symlink_to(os.path.relpath(other, snap))
+        self.assertIsNone(hf_weight_name(str(blob)))
+
+    def test_a_mapped_cache_blob_is_named_from_the_snapshot_symlink(self):
+        repo = self.root / "hub" / "models--mlx-community--Tiny"
+        weights = repo / "blobs" / "abc123"
+        shard = repo / "blobs" / "shard789"
+        token = repo / "blobs" / "tok456"
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(self.blob)
+        shard.write_bytes(self.blob)
+        token.write_bytes(self.blob)
+        snap = repo / "snapshots" / "rev"
+        snap.mkdir(parents=True)
+        (snap / "model.safetensors").symlink_to(os.path.relpath(weights, snap))
+        (snap / "model-00001-of-00002.safetensors").symlink_to(os.path.relpath(shard, snap))
+        (snap / "tokenizer.json").symlink_to(os.path.relpath(token, snap))
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), \
+                patch("gputaskman.procinfo.is_gguf", return_value=False) as magic:
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=8),
+                               SimpleNamespace(path=str(shard), rss=4),
+                               SimpleNamespace(path=str(token), rss=1)])
+        self.assertNotIn(str(weights), [call.args[0] for call in magic.call_args_list])
+        self.assertNotIn(str(shard), [call.args[0] for call in magic.call_args_list])
+        self.assertEqual(sorted(m.path for m in detail.models), sorted((str(weights), str(shard))))
+        for model in detail.models:
+            self.assertEqual(model.store_name, "mlx-community/Tiny")
+            self.assertEqual(model.sources, ["mapped", "cmdline"])
+            self.assertEqual(model.evidence, "confirmed (mapped+cmdline)")
+            self.assertFalse(model.gguf)
+        self.assertEqual(detail.mlx_arg, "")
+
+    def test_a_symlinked_model_directory_matches_the_mapped_file(self):
+        real = self.root / "Llama-3.2-1B-4bit"
+        real.mkdir()
+        link = self.root / "current"
+        link.symlink_to(real, target_is_directory=True)
+        weights = real / "weights.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", str(link)])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(detail.models[0].store_name, "current")
+        self.assertEqual(detail.mlx_arg, "")
+
+    def test_an_unsearchable_local_folder_does_not_confirm_a_repo_id(self):
+        cache = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        weights = cache / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), \
+                stat_denied_at(self.root / "mlx-community" / "Tiny"):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_an_unreadable_cwd_does_not_confirm_a_repo_id(self):
+        folder = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=""):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_joined_python_flags_still_reach_the_module(self):
+        for flags in (["-Xfrozen_modules=off", "-Wignore"], ["-X", "frozen_modules=off", "-W", "ignore"]):
+            detail = ProcDetail(123, "python3", cmdline=[
+                "python3", *flags, "-m", "mlx_lm.generate", "--model", "mlx-community/Tiny"])
+            self.scan(detail, [])
+            self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_a_snapshot_listing_error_does_not_raise(self):
+        class Broken:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                raise OSError("listing failed")
+
+        blob = self.root / "hub" / "models--org--Repo" / "blobs" / "abc"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(self.blob)
+        from gputaskman.stores import _hf_blob_cache, hf_weight_name
+        _hf_blob_cache.clear()
+        with patch("gputaskman.stores.os.scandir", return_value=Broken()):
+            self.assertIsNone(hf_weight_name(str(blob)))
+
+    def test_a_local_folder_does_not_confirm_a_cached_copy_with_the_same_name(self):
+        (self.root / "mlx-community" / "Tiny").mkdir(parents=True)
+        cache = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        cached = cache / "model.safetensors"
+        cached.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.server", cmdline=["mlx_lm.server", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(cached), rss=1)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].evidence, "in use (mapped)")
+        self.assertEqual(detail.models[0].store_name, "mlx-community/Tiny")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+
+    def test_the_last_model_argument_is_the_one_that_counts(self):
+        first = self.root / "hub" / "models--org--B" / "snapshots" / "abc" / "model.safetensors"
+        second = self.root / "hub" / "models--mlx-community--Tiny" / "snapshots" / "abc" / "model.safetensors"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.write_bytes(self.blob)
+        second.write_bytes(self.blob)
+        detail = ProcDetail(123, "mlx_lm.server", cmdline=[
+            "mlx_lm.server", "--model", "org/B", "--model", "mlx-community/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(first), rss=1), SimpleNamespace(path=str(second), rss=1)])
+        by_name = {m.store_name: m.sources for m in detail.models}
+        self.assertEqual(by_name, {"org/B": ["mapped"], "mlx-community/Tiny": ["mapped", "cmdline"]})
+        self.assertEqual(detail.mlx_arg, "")
+
+    def test_a_named_file_is_not_repeated_as_a_sizeless_launch_argument(self):
+        other = self.root / "encoder.onnx"
+        other.write_bytes(b"onnx")
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", str(other)])
+        self.scan(detail, [])
+        self.assertEqual(detail.mlx_arg, "")
+        self.assertEqual([(m.sources, m.store_name) for m in detail.models], [(["cmdline"], None)])
+
+    def test_unmatched_model_argument_has_no_size_and_a_path_arg_stays_unproven(self):
+        folder = self.root / "MyModel"
+        folder.mkdir()
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        (folder / "tiny.safetensors").write_bytes(b"\0" * 32)
+        detail = ProcDetail(123, "python3", exe=str(self.root / "python3"), cmdline=[
+            "python3", "-m", "mlx_vlm.generate", "--model", "mlx-community/Tiny", str(weights)])
+        with patch("gputaskman.procinfo.installed_models", return_value=[]) as installed:
+            self.scan(detail, [SimpleNamespace(path=str(self.root / "libmlx.0.dylib"), rss=0),
+                               SimpleNamespace(path=str(folder / "tiny.safetensors"), rss=1)])
+        installed.assert_called_once()
+        self.assertEqual([m.path for m in detail.models], [str(weights)])
+        self.assertEqual(detail.models[0].sources, ["path-arg"])
+        self.assertIsNone(detail.models[0].store_name)
+        self.assertEqual(detail.models[0].evidence, "path-arg (not proven loaded)")
+        self.assertEqual(detail.mlx_arg, "mlx-community/Tiny")
+        self.assertEqual(classify(detail, {}), "AI")
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail)
+        self.assertEqual(row.inside, "path-arg (unproven): model.safetensors, mlx-community/Tiny (launch arg)")
+        s = snapshot()
+        s.procs[0] = row
+        s.procs[0].llm = None
+        text = to_text(s)
+        self.assertIn("   launch arg: mlx-community/Tiny", text.splitlines())
+        data = to_dict(s)["processes"][0]
+        self.assertEqual(data["mlx_model"], "mlx-community/Tiny")
+        from gputaskman.replay import _model_label
+        self.assertEqual(_model_label(data), "path-arg (unproven): model.safetensors, mlx-community/Tiny (launch arg)")
+
+    def test_mlx_launch_argument_is_not_also_a_pytorch_argument(self):
+        detail = ProcDetail(123, "mlx_lm.generate", cmdline=["mlx_lm.generate", "--model", "org/Tiny"])
+        self.scan(detail, [SimpleNamespace(path=str(self.root / "libmlx.dylib"), rss=0),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.runtimes, ["PyTorch", "MLX"])
+        self.assertEqual(detail.mlx_arg, "org/Tiny")
+        self.assertEqual(detail.torch_arg, "")
+        s = snapshot()
+        s.procs[0] = ProcRow(123, detail.name, "AI", ProcGpu(), detail)
+        data = to_dict(s)["processes"][0]
+        self.assertEqual(data["mlx_model"], "org/Tiny")
+        self.assertNotIn("torch_model", data)
+        data["torch_model"] = data["mlx_model"]
+        from gputaskman.replay import _model_label
+        self.assertEqual(_model_label(data), "org/Tiny (launch arg)")
+
+    def test_other_runtimes_and_other_commands_are_unchanged(self):
+        folder = self.root / "MyModel"
+        folder.mkdir()
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "mlx-community/Tiny"])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].store_name, "MyModel")
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.mlx_arg, "")
+        self.assertEqual(detail.torch_arg, "mlx-community/Tiny")
+        self.assertEqual(detail.runtimes, ["PyTorch"])
+        untouched = ProcDetail(123, "llama-server", cmdline=["llama-server", "--model", "org/name"])
+        self.scan(untouched, [])
+        self.assertEqual(untouched.models, [])
+        self.assertEqual(untouched.mlx_arg, "")
+
+
+class TorchModelTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.blob = b"\0" * (4 * MiB)
+
+    def scan(self, detail, maps):
+        with patch("gputaskman.procinfo._memory_maps", return_value=list(maps)), \
+                patch("gputaskman.procinfo.read_gguf") as header:
+            ProcInspector().scan(detail)
+        header.assert_not_called()
+        return detail
+
+    def test_mapped_weights_are_named_from_the_folder(self):
+        folder = self.root / "Tiny"
+        folder.mkdir()
+        weights = folder / "model.safetensors"
+        other = folder / "pytorch_model.safetensors"
+        weights.write_bytes(self.blob)
+        other.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py"])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(other), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.runtimes, ["PyTorch"])
+        self.assertEqual(detail.torch_arg, "")
+        self.assertEqual([m.store_name for m in detail.models], ["Tiny", "Tiny"])
+        self.assertTrue(all(m.sources == ["mapped"] for m in detail.models))
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail)
+        self.assertEqual(row.inside, "Tiny")
+
+    def test_a_repo_id_confirms_a_mapped_cache_blob(self):
+        repo = self.root / "hub" / "models--org--Tiny"
+        weights = repo / "blobs" / "abc123"
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(self.blob)
+        snap = repo / "snapshots" / "rev"
+        snap.mkdir(parents=True)
+        (snap / "pytorch_model.bin").symlink_to(os.path.relpath(weights, snap))
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model_name_or_path", "org/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), \
+                patch("gputaskman.procinfo.is_gguf", return_value=False) as magic:
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=8),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertNotIn(str(weights), [call.args[0] for call in magic.call_args_list])
+        self.assertEqual(detail.models[0].store_name, "org/Tiny")
+        self.assertEqual(detail.models[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(detail.models[0].evidence, "confirmed (mapped+cmdline)")
+        self.assertEqual(detail.torch_arg, "")
+
+    def test_an_unreadable_cwd_does_not_confirm_a_repo_id(self):
+        folder = self.root / "hub" / "models--org--Tiny" / "snapshots" / "abc"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--pretrained_model_name_or_path", "org/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=""):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].store_name, "org/Tiny")
+        self.assertEqual(detail.torch_arg, "org/Tiny")
+
+    def test_an_unsearchable_local_folder_does_not_confirm_a_repo_id(self):
+        cache = self.root / "hub" / "models--org--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        weights = cache / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "org/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), \
+                stat_denied_at(self.root / "org" / "Tiny"):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].store_name, "org/Tiny")
+        self.assertEqual(detail.torch_arg, "org/Tiny")
+
+    def test_an_architecture_name_is_left_unused(self):
+        folder = self.root / "Tiny"
+        folder.mkdir()
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "resnet50"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].store_name, "Tiny")
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.torch_arg, "")
+
+    def test_a_parent_directory_does_not_claim_the_models_inside_it(self):
+        folder = self.root / "models" / "Tiny"
+        folder.mkdir(parents=True)
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", str(self.root / "models")])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].store_name, "Tiny")
+        self.assertEqual(detail.torch_arg, "models")
+
+    def test_a_local_folder_does_not_confirm_a_cached_copy(self):
+        (self.root / "org" / "Tiny").mkdir(parents=True)
+        cache = self.root / "hub" / "models--org--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        cached = cache / "model.safetensors"
+        cached.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "org/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(cached), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].sources, ["mapped"])
+        self.assertEqual(detail.models[0].store_name, "org/Tiny")
+        self.assertEqual(detail.torch_arg, "org/Tiny")
+
+    def test_torchrun_reads_a_model_before_libtorch_is_loaded(self):
+        for cmdline in (
+            ["torchrun", "--nproc_per_node=1", "train.py", "--model", "org/Tiny"],
+            ["python3", "-Xfrozen_modules=off", "-m", "torch.distributed.run", "train.py", "--model", "org/Tiny"],
+            ["accelerate", "launch", "train.py", "--pretrained-model-name-or-path", "org/Tiny"],
+            ["python3", "-m", "torch.distributed.launch", "train.py", "--model-name-or-path", "org/Tiny"],
+            ["python3", "-m", "accelerate.commands.launch", "train.py", "--model_name_or_path", "org/Tiny"],
+        ):
+            detail = ProcDetail(123, os.path.basename(cmdline[0]), cmdline=cmdline)
+            self.scan(detail, [])
+            self.assertEqual(detail.torch_arg, "org/Tiny")
+            self.assertEqual(detail.models, [])
+            self.assertNotIn("PyTorch", detail.runtimes)
+
+    def test_the_last_real_model_argument_wins(self):
+        detail = ProcDetail(123, "torchrun", cmdline=[
+            "torchrun", "train.py", "--model_name_or_path", "org/A", "--model", "resnet50",
+            "--model", "org/Tiny"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [])
+        self.assertEqual(detail.torch_arg, "org/Tiny")
+
+    def test_a_later_repo_id_does_not_confirm_the_earlier_model_file(self):
+        weights = self.root / "old" / "model.safetensors"
+        weights.parent.mkdir()
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model", str(weights), "--model", "org/New"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)):
+            self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["mapped"])])
+        self.assertEqual(detail.torch_arg, "org/New")
+
+    def test_unmapped_files_passed_to_model_path_flags_are_only_launch_arguments(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        torch = SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)
+        for flag in ("--model_name_or_path", "--model-name-or-path",
+                     "--pretrained_model_name_or_path", "--pretrained-model-name-or-path"):
+            for args in ([flag, str(weights)], [f"{flag}={weights}"]):
+                for exe, maps, label, sources in (
+                        ("python3", [torch], weights.name, []),
+                        ("torchrun", [], weights.name, []),
+                        ("python3", [], "", [["path-arg"]])):
+                    with self.subTest(args=args, exe=exe, label=label):
+                        detail = ProcDetail(123, exe, cmdline=[exe, "train.py", *args])
+                        self.scan(detail, maps)
+                        self.assertEqual([m.sources for m in detail.models], sources)
+                        self.assertEqual(detail.torch_arg, label)
+
+    def test_a_positional_path_hint_does_not_hide_the_same_file_as_a_launch_argument(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "torchrun", cmdline=[
+            "torchrun", "train.py", "--model-name-or-path", str(weights), str(weights)])
+        self.scan(detail, [])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["path-arg"])])
+        self.assertEqual(detail.torch_arg, weights.name)
+
+    def test_an_unmatched_repo_id_has_no_size(self):
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", "org/Tiny"])
+        self.scan(detail, [SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models, [])
+        self.assertEqual(detail.torch_arg, "org/Tiny")
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail)
+        self.assertEqual(row.inside, "org/Tiny (launch arg)")
+        s = snapshot()
+        s.procs[0] = row
+        data = to_dict(s)["processes"][0]
+        self.assertEqual(data["torch_model"], "org/Tiny")
+        self.assertNotIn("mlx_model", data)
+        text = to_text(s)
+        self.assertIn("   launch arg: org/Tiny", text.splitlines())
+        from gputaskman.replay import _model_label
+        self.assertEqual(_model_label(data), "org/Tiny (launch arg)")
+
+    def test_a_path_argument_stays_unproven(self):
+        folder = self.root / "Tiny"
+        folder.mkdir()
+        weights = folder / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model_name_or_path", "org/Other", str(weights)])
+        self.scan(detail, [SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual(detail.models[0].sources, ["path-arg"])
+        self.assertIsNone(detail.models[0].store_name)
+        self.assertEqual(detail.torch_arg, "org/Other")
+
+    def test_a_numbered_bin_shard_blob_is_named_from_the_snapshot(self):
+        repo = self.root / "hub" / "models--org--Tiny"
+        first = repo / "blobs" / "shard-a"
+        second = repo / "blobs" / "shard-b"
+        first.parent.mkdir(parents=True)
+        first.write_bytes(self.blob)
+        second.write_bytes(self.blob)
+        snap = repo / "snapshots" / "rev"
+        snap.mkdir(parents=True)
+        (snap / "pytorch_model-00001-of-00002.bin").symlink_to(os.path.relpath(first, snap))
+        (snap / "pytorch_model-00002-of-00002.bin").symlink_to(os.path.relpath(second, snap))
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py"])
+        self.scan(detail, [SimpleNamespace(path=str(first), rss=1),
+                           SimpleNamespace(path=str(second), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([m.store_name for m in detail.models], ["org/Tiny", "org/Tiny"])
+        self.assertTrue(all(m.sources == ["mapped"] for m in detail.models))
+        row = ProcRow(123, "python3", "AI", ProcGpu(), detail)
+        self.assertEqual(row.inside, "org/Tiny")
+
+    def test_a_small_pytorch_model_bin_is_not_listed(self):
+        folder = self.root / "Tiny"
+        folder.mkdir()
+        small = folder / "pytorch_model.bin"
+        weights = folder / "model.safetensors"
+        small.write_bytes(self.blob)
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py"])
+        self.scan(detail, [SimpleNamespace(path=str(small), rss=1),
+                           SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([m.path for m in detail.models], [str(weights)])
+
+    def test_a_mapped_file_the_flag_names_keeps_cmdline_evidence(self):
+        weights = self.root / "foo.gguf"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=["python3", "train.py", "--model", str(weights)])
+        self.scan(detail, [SimpleNamespace(path=str(weights), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["mapped", "cmdline"])])
+        self.assertEqual(detail.models[0].evidence, "confirmed (mapped+cmdline)")
+        self.assertEqual(detail.torch_arg, "")
+
+    def test_torchrun_keeps_an_unmapped_model_file_as_a_launch_argument(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "torchrun", cmdline=["torchrun", "train.py", "--model", str(weights)])
+        self.scan(detail, [])
+        self.assertEqual(detail.models, [])
+        self.assertEqual(detail.torch_arg, weights.name)
+
+    def test_a_later_pytorch_flag_replaces_an_earlier_model_file(self):
+        earlier, later = self.root / "old.safetensors", self.root / "new.safetensors"
+        earlier.write_bytes(self.blob)
+        later.write_bytes(self.blob)
+        detail = ProcDetail(123, "torchrun", cmdline=[
+            "torchrun", "train.py", "--model", str(earlier), "--model_name_or_path", str(later)])
+        self.scan(detail, [])
+        self.assertEqual(detail.models, [])
+        self.assertEqual(detail.torch_arg, later.name)
+        mapped = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model", str(earlier), "--model", str(later)])
+        self.scan(mapped, [SimpleNamespace(path=str(earlier), rss=1),
+                           SimpleNamespace(path=str(later), rss=1),
+                           SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual({m.path: m.sources for m in mapped.models},
+                         {str(earlier): ["mapped"], str(later): ["mapped", "cmdline"]})
+        self.assertEqual(mapped.torch_arg, "")
+
+    def test_a_custom_app_keeps_a_pytorch_flag_as_a_path_argument(self):
+        weights = self.root / "model.safetensors"
+        weights.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "app.py", "--model-name-or-path", str(weights)])
+        self.scan(detail, [])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(weights), ["path-arg"])])
+        self.assertEqual(detail.torch_arg, "")
+
+    def test_an_unsearchable_file_argument_stays_a_launch_argument(self):
+        hidden = self.root / "hidden" / "weights.safetensors"
+        hidden.parent.mkdir()
+        hidden.write_bytes(self.blob)
+        cache = self.root / "hub" / "models--org--Tiny" / "snapshots" / "abc"
+        cache.mkdir(parents=True)
+        mapped = cache / "model.safetensors"
+        mapped.write_bytes(self.blob)
+        detail = ProcDetail(123, "python3", cmdline=[
+            "python3", "train.py", "--model", "hidden/weights.safetensors"])
+        with patch("gputaskman.procinfo._process_cwd", return_value=str(self.root)), stat_denied_at(hidden):
+            self.scan(detail, [SimpleNamespace(path=str(mapped), rss=1),
+                               SimpleNamespace(path=str(self.root / "libtorch_cpu.dylib"), rss=0)])
+        self.assertEqual([(m.path, m.sources) for m in detail.models], [(str(mapped), ["mapped"])])
+        self.assertEqual(detail.models[0].store_name, "org/Tiny")
+        self.assertEqual(detail.torch_arg, "weights.safetensors")
+
+
+class GbTests(unittest.TestCase):
+    def test_moves_up_a_unit_when_rounding_reaches_it(self):
+        for n, text in [(GiB - MiB // 2 - 1, "1023 MB"), (GiB - MiB // 2, "1.00 GB"), (GiB, "1.00 GB"),
+                        (-(GiB - MiB // 4), "-1.00 GB"), (512 * MiB, "512 MB")]:
+            with self.subTest(n=n):
+                self.assertEqual(gb(n), text)
+
+    def test_overflowed_average_still_formats(self):
+        # Summing finite readings in a saved recording can overflow before division.
+        self.assertEqual(gb(float("inf")), "inf GB")
+
+
 class FormatMetricTests(unittest.TestCase):
     """Device metrics render as integers by default; explicit specs and the JSON path are unaffected."""
 
@@ -3259,3 +5110,159 @@ class FormatMetricTests(unittest.TestCase):
         self.assertEqual(format_metric(3, unit="C"), "3C")  # int stays int
         self.assertEqual(format_metric(None), "N/A")
 
+
+class BufferTierAndLlamaOffloadTests(unittest.TestCase):
+    def test_buffer_tier_classifies_gpu_host_remote_and_unknown(self):
+        for dev in ("CUDA0", "CUDA1", "Vulkan0", "ROCm0", "HIP0", "Metal", "Metal0_Mapped", "SYCL0", "CANN0"):
+            with self.subTest(gpu=dev):
+                self.assertEqual(buffer_tier(dev), "gpu")
+                self.assertTrue(is_gpu_device(dev))
+        for dev in ("CPU", "CPU_Mapped", "CPU_REPACK", "CPU_AARCH64", "CUDA_Host", "Vulkan_Host",
+                    "ROCm_Host", "HIP_Host", "SYCL_Host", "CANN_Host", "MMAP"):
+            with self.subTest(host=dev):
+                self.assertEqual(buffer_tier(dev), "host")
+                self.assertFalse(is_gpu_device(dev))
+        for dev in ("RPC[10.0.0.2:50052]", "rpc[node1:50052]"):
+            with self.subTest(remote=dev):
+                self.assertEqual(buffer_tier(dev), "remote")
+                self.assertFalse(is_gpu_device(dev))
+        self.assertEqual(buffer_tier(""), "unknown")
+        self.assertFalse(is_gpu_device(""))
+
+    def test_parse_load_log_records_tiers_including_host_kv_and_lora(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(
+                "2026-12-17T10:00:00Z load_tensors:        CUDA0 model buffer size = 12000.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors:    CUDA_Host model buffer size = 48000.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors:   CPU_Mapped model buffer size = 16000.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors:   CPU_REPACK model buffer size =  4096.00 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors: RPC[10.0.0.2:50052] model buffer size = 8192.00 MiB\n"
+                "2026-12-17T10:00:01Z llama_context:       CUDA0 KV buffer size =  2048.00 MiB\n"
+                "2026-12-17T10:00:01Z llama_context:   CUDA_Host KV buffer size =  4096.00 MiB\n"
+                "2026-12-17T10:00:01Z llama_adapter:       CUDA0 LoRA buffer size =    64.00 MiB\n",
+                encoding="utf-8",
+            )
+            records = parse_load_log(str(path))
+        self.assertEqual(
+            [(r.device, r.tier, r.kind, r.bytes // MiB) for r in records],
+            [
+                ("CUDA0", "gpu", "weights", 12000),
+                ("CUDA_Host", "host", "weights", 48000),
+                ("CPU_Mapped", "host", "weights", 16000),
+                ("CPU_REPACK", "host", "weights", 4096),
+                ("RPC[10.0.0.2:50052]", "remote", "weights", 8192),
+                ("CUDA0", "gpu", "kv", 2048),
+                ("CUDA_Host", "host", "kv", 4096),
+                ("CUDA0", "gpu", "lora", 64),
+            ],
+        )
+        line = log_buffer_text(records[1], datetime(2026, 12, 17, 9, 59, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(line, "[host] CUDA_Host weights: 48000 MiB at 2026-12-17T10:00:00Z")
+        self.assertEqual(LoggedBuffer("CUDA_Host", "kv", 512 * MiB, None, None, "missing").tier, "host")
+
+    def test_llama_offload_flags_parse_and_stay_quiet_when_absent(self):
+        self.assertIsNone(parse_llama_offload(["llama-server", "-m", "m.gguf", "-c", "8192", "-ngl", "all"]))
+        self.assertIsNone(parse_llama_offload(["llama-server", "-m", "m.gguf", "-ngl", "99"], total_layers=32))
+        self.assertIsNone(parse_llama_offload(["llama-server", "-m", "m.gguf", "-ngl", "20"]))
+        self.assertIsNone(parse_llama_offload(["llama-server", "--api-key", "-cmoe"]))
+
+        cmd = [
+            "llama-server", "-m", "qwen3-moe.gguf", "--n-gpu-layers=20", "--cpu-moe",
+            "-ncmoe", "12", "--n-cpu-ffn=4", "--moe-cache-mib", "4096", "--moe-cache-fit",
+            "--no-kv-offload", "-ot", r"\.ffn_.*_exps\.=CUDA_Host,token_embd=CPU",
+            r"--override-tensor=blk\.0\.ffn_down=CUDA0",
+        ]
+        parsed = parse_llama_offload(cmd, total_layers=32)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.runtime, "llama.cpp")
+        self.assertEqual(parsed.n_gpu_layers, 20)
+        self.assertTrue(parsed.cpu_moe)
+        self.assertEqual(parsed.n_cpu_moe, 12)
+        self.assertEqual(parsed.n_cpu_ffn, 4)
+        self.assertEqual(parsed.moe_cache_mib, 4096)
+        self.assertTrue(parsed.moe_cache_fit)
+        self.assertFalse(parsed.kv_offload)
+        self.assertEqual(parsed.tensor_overrides, [
+            TensorOverride(r"\.ffn_.*_exps\.", "CUDA_Host", "host"),
+            TensorOverride("token_embd", "CPU", "host"),
+            TensorOverride(r"blk\.0\.ffn_down", "CUDA0", "gpu"),
+        ])
+        text = offload_text(parsed)
+        self.assertIn("runtime-configured, launch flags; not measured residency", text)
+        self.assertIn("MoE experts on CPU (all)", text)
+        self.assertIn("KV cache on CPU (--no-kv-offload)", text)
+        self.assertIn(r"\.ffn_.*_exps\.=CUDA_Host [host]", text)
+
+        self.assertTrue(parse_llama_offload(["llama-server", "-nkvo", "--kv-offload"]).kv_offload)
+        partial = parse_llama_offload(["llama-server", "-ncmoe", "-nkvo", "--moe-cache-mib=-10", "-ot", "badentry"])
+        self.assertIsNone(partial.n_cpu_moe)
+        self.assertIsNone(partial.moe_cache_mib)
+        self.assertFalse(partial.kv_offload)
+        self.assertEqual(partial.tensor_overrides, [])
+
+        entries = ",".join(f"blk.{i}.ffn=CPU" for i in range(MAX_TENSOR_OVERRIDES + 5))
+        bounded = parse_llama_offload(["llama-server", "-ot", entries])
+        self.assertEqual(len(bounded.tensor_overrides), MAX_TENSOR_OVERRIDES)
+        self.assertTrue(bounded.tensor_overrides_truncated)
+        self.assertIn("(+more)", offload_text(bounded))
+
+    def test_build_view_nkvo_omits_kv_from_gpu_segments_and_surfaces_offload_in_report(self):
+        model = gguf("qwen3moe", block_count=32, context_length=32768,
+                     **{"attention.head_count": 32, "attention.head_count_kv": 8,
+                        "attention.key_length": 128, "attention.value_length": 128})
+        model.layer_bytes = {i: 512 * MiB for i in range(32)}
+        model.tensor_bytes = 32 * 512 * MiB
+        d = ProcDetail(
+            7, "llama-server",
+            cmdline=["llama-server", "-m", "model.gguf", "-c", "8192", "--no-kv-offload", "-cmoe"],
+            models=[MappedModel("model.gguf", 16 * GiB, None, True, ["mapped"])],
+        )
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            view = build_view(d, 20 * GiB, 0, None)
+        self.assertFalse(any(s.kind == "kv" for s in view.segments))
+        self.assertIn(("compute + runtime (KV offload off)", "unknown"), [(s.label, s.kind) for s in view.segments])
+        self.assertTrue(any("--no-kv-offload" in n for n in view.notes))
+        self.assertTrue(any("MoE experts on host memory" in n for n in view.notes))
+        self.assertEqual(sum(s.bytes for s in view.segments), 20 * GiB)
+        s = snapshot()
+        s.procs[0] = ProcRow(d.pid, d.name, classify(d, {}), ProcGpu(dedicated=20 * GiB), d, view)
+        data = to_dict(s)["processes"][0]["llm"]["offload"]
+        self.assertEqual(data["runtime"], "llama.cpp")
+        self.assertEqual(data["provenance"], "runtime-configured")
+        self.assertTrue(data["cpu_moe"])
+        self.assertFalse(data["kv_offload"])
+        self.assertIn("Offload settings (runtime-configured, launch flags; not measured residency):", to_text(s))
+
+
+class LlamaOffloadUiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inspector_renders_llama_offload_and_tiered_log_history(self):
+        snap = snapshot()
+        row = snap.procs[0]
+        row.detail = ProcDetail(
+            10, "llama-server",
+            cmdline=["llama-server", "-m", "m.gguf", "-cmoe", "-nkvo", "-ot", r"\.ffn_.*_exps\.=CUDA_Host"],
+            create_time=datetime(2026, 12, 17, 9, 59, tzinfo=timezone.utc).timestamp(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(
+                "2026-12-17T10:00:00Z load_tensors: CUDA0 model buffer size = 1000 MiB\n"
+                "2026-12-17T10:00:00Z load_tensors: CUDA_Host model buffer size = 4000 MiB\n"
+                "2026-12-17T10:00:01Z llama_context: CPU KV buffer size = 512 MiB\n",
+                encoding="utf-8",
+            )
+            row.llm = build_view(row.detail, row.gpu.dedicated, row.gpu.shared, None, str(path))
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+        self.assertIn("Offload settings (runtime-configured, launch flags; not measured residency):", text)
+        self.assertIn("MoE experts on CPU (all)", text)
+        self.assertIn("[gpu] CUDA0 weights: 1000 MiB", text)
+        self.assertIn("[host] CUDA_Host weights: 4000 MiB", text)
+        self.assertIn("[host] CPU kv: 512 MiB", text)

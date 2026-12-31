@@ -10,8 +10,10 @@ from unittest.mock import patch
 
 from gputaskman.cli import main
 from gputaskman.collector import Snapshot
-from gputaskman.diff import diff, load, match, to_text
+from gputaskman.diff import change, diff, load, match, to_text
+from gputaskman.dxgi import Adapter
 from gputaskman.report import to_dict
+from gputaskman.summary import split_runs
 from gputaskman.tcc import TccAdapter
 
 GiB = 1 << 30
@@ -84,10 +86,11 @@ class PidReuseTests(unittest.TestCase):
 
     def test_a_reused_pid_is_gone_and_new_with_or_without_ports(self):
         for ports in ([8080], []):  # name+ports and unique-name fallbacks must not pair them either
-            with self.subTest(ports=ports):
-                before = [proc(42, "llama-server", ports=ports, started=100.0)]
-                after = [proc(42, "llama-server", ports=ports, started=200.0)]
-                self.assertEqual(pairs(before, after), {(None, 42, "new"), (42, None, "gone")})
+            for pid in (42, 10.0):
+                with self.subTest(ports=ports, pid=pid):
+                    before = [proc(pid, "llama-server", ports=ports, started=100.0)]
+                    after = [proc(pid, "llama-server", ports=ports, started=200.0)]
+                    self.assertEqual(pairs(before, after), {(None, pid, "new"), (pid, None, "gone")})
 
     def test_one_lifetime_still_pairs_by_pid_within_the_rounding_tolerance(self):
         for later in (100.0, 101.9, 102.0, 98.0):
@@ -101,7 +104,7 @@ class PidReuseTests(unittest.TestCase):
         # ... means the key is absent (an older snapshot); the rest are values a snapshot could carry
         for before_value, after_value in ((..., 200.0), (100.0, ...), (None, None), (None, 200.0), (0.0, 200.0),
                                           (-5.0, 200.0), (True, 200.0), ("100", 200.0), ([100.0], 200.0),
-                                          (float("nan"), 200.0), (float("inf"), 200.0)):
+                                          (float("nan"), 200.0), (float("inf"), 200.0), (10**400, 200.0)):
             with self.subTest(before=before_value, after=after_value):
                 before = [proc(42, "a.exe", started=before_value)]
                 after = [proc(42, "a.exe", started=after_value)]
@@ -242,6 +245,19 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)  # one row per lifetime, each absent from the other snapshot
         self.assertTrue(all("not listed" in row for row in rows))
 
+    def test_nonfinite_boolean_and_oversized_taken_leave_seconds_unknown(self):
+        for before_taken, after_taken in (
+            (True, False),
+            (0.0, float("inf")),
+            (0.0, float("nan")),
+            (0.0, 10**400),
+            (-1e308, 1e308),
+        ):
+            with self.subTest(before=before_taken, after=after_taken):
+                d = diff(snap([], 0, 0, taken=before_taken), snap([], 0, 0, taken=after_taken))
+                self.assertIsNone(d["seconds"])
+                self.assertIn("gputaskman diff:", to_text(d))
+
 
 class AdapterGuardTests(unittest.TestCase):
     def pair(self, before, after, backend="wddm"):
@@ -255,6 +271,20 @@ class AdapterGuardTests(unittest.TestCase):
         d = self.pair(gpu_adapter(luid=0x4BB7), gpu_adapter(luid=0x5A01))  # a reboot, or the adapter was re-enabled
         self.assertEqual((d["adapter_check"], d["adapter_note"]), ("pci", None))
         self.assertNotIn("Warning", to_text(d))
+
+    def test_packed_windows_recordings_pair_with_split_pci_addresses(self):
+        old = snap([], 0, 0, adapter=gpu_adapter(pci=(0x401, 2, 3)))
+        a = Adapter(7, "RTX", 0x10de, 16 * GiB, 0, False, (0x401, 2, 3))
+        now = json.loads(json.dumps(to_dict(Snapshot(101, a, [a], None, "", "", 16 * GiB, 0, 0))))
+        self.assertEqual(now["adapter"]["pci_address"], [1, 2, 3])
+        self.assertEqual(now["adapter"]["pci_domain"], 4)
+        for before, after in ((old, now), (now, old)):
+            self.assertEqual(diff(before, after)["adapter_check"], "pci")
+        self.assertEqual(len(split_runs([old, now])), 1)
+        now["adapter"]["pci_domain"] = 0
+        with self.assertRaisesRegex(ValueError, "PCI domains"):
+            diff(old, now)
+        self.assertEqual(len(split_runs([old, now])), 2)
 
     def test_compute_domains_survive_json_without_device_telemetry(self):
         snapshots = []
@@ -436,6 +466,216 @@ class LoadAndCliTests(unittest.TestCase):
         with patch("sys.argv", ["gputaskman", "diff", a, c, "--json"]), contextlib.redirect_stdout(out):
             main()
         self.assertEqual(json.loads(out.getvalue())["adapter_check"], "pci")
+
+    def test_malformed_non_finite_and_bool_counters_are_unknown(self):
+        self.assertEqual(change(1e308, -1e308), {"before": 1e308, "after": -1e308, "delta": None})
+        self.assertEqual(change(True, False), {"before": None, "after": None, "delta": None})
+        before = snap(
+            [
+                proc(
+                    1,
+                    "llama",
+                    vram=float("inf"),
+                    llm={
+                        "n_ctx": True,
+                        "segments": [
+                            "bad-entry",
+                            {"kind": "weights", "bytes": True, "exact": True},
+                            {"kind": "weights", "bytes": "bad", "exact": True},
+                            {"kind": "kv", "bytes": float("inf"), "exact": True},
+                            {"kind": "compute", "bytes": 10**400, "exact": True},
+                            {"kind": "runtime", "bytes": 512, "exact": True},
+                        ],
+                    },
+                )
+            ],
+            used=True,
+            attributed="bad",
+        )
+        after = snap([proc(1, "llama", vram=10**400)], used=float("nan"), attributed=float("inf"))
+        d = diff(before, after)
+        self.assertEqual(d["device"]["vram_used"], {"before": None, "after": None, "delta": None})
+        self.assertEqual(d["device"]["unattributed"], {"before": None, "after": None, "delta": None})
+        seg = d["processes"][0]["runtime"]["segments"]
+        for kind in ("weights", "kv", "compute"):
+            self.assertEqual(seg[kind], {"before": None, "after": None, "delta": None,
+                                         "source": "runtime-reported"})
+        self.assertEqual(seg["runtime"]["before"], 512)
+        self.assertEqual(d["processes"][0]["runtime"]["n_ctx"], {"before": None, "after": None, "delta": None})
+        self.assertIn("gputaskman diff", to_text(d))
+
+    def test_cli_malformed_segment_makes_its_kind_unknown_without_losing_other_kinds(self):
+        before_segments = [
+            {"kind": "weights", "bytes": GiB, "exact": True},
+            {"kind": "weights", "bytes": "bad", "exact": True},
+            {"kind": "kv", "bytes": False, "exact": True},
+            {"kind": "kv", "bytes": GiB, "exact": True},
+            {"kind": "runtime", "bytes": GiB, "exact": False},
+            {"kind": "runtime", "bytes": GiB, "exact": True},
+        ]
+        after_segments = [
+            {"kind": "weights", "bytes": 2 * GiB, "exact": True},
+            {"kind": "kv", "bytes": 0, "exact": True},
+            {"kind": "runtime", "bytes": 3 * GiB, "exact": True},
+        ]
+        before = self.write("before.json", snap([proc(1, "llama", llm={"segments": before_segments})], GiB, GiB),
+                            "utf-8")
+        after = self.write("after.json", snap([proc(1, "llama", llm={"segments": after_segments})], GiB, GiB),
+                           "utf-8")
+        args = ["gputaskman", "diff", before, after]
+        out = io.StringIO()
+        with patch("sys.argv", [*args, "--json"]), contextlib.redirect_stdout(out):
+            main()
+        row, = json.loads(out.getvalue())["processes"]
+        self.assertEqual(row["runtime"]["segments"], {
+            "weights": {"before": None, "after": 2 * GiB, "delta": None, "source": "runtime-reported"},
+            "kv": {"before": None, "after": 0, "delta": None, "source": "runtime-reported"},
+            "runtime": {"before": 2 * GiB, "after": 3 * GiB, "delta": GiB, "source": "estimated"},
+        })
+
+        out = io.StringIO()
+        with patch("sys.argv", args), contextlib.redirect_stdout(out):
+            main()
+        text = out.getvalue()
+        self.assertRegex(text, r"(?m)^  weights +N/A -> +2\.00 GB +N/A +runtime-reported$")
+        self.assertRegex(text, r"(?m)^  kv +N/A -> +0 MB +N/A +runtime-reported$")
+        self.assertRegex(text, r"(?m)^  runtime +2\.00 GB -> +3\.00 GB +\+1\.00 GB +estimated$")
+
+    def test_malformed_process_metadata_llm_files_and_memory_note(self):
+        before = {
+            **snap(
+                [
+                    "not-a-dict",
+                    {
+                        "pid": {"bad": 1},
+                        "host": ["bad"],
+                        "name": {"bad": "name"},
+                        "vram_bytes": GiB,
+                        "ports": [8080, "bad"],
+                        "llm": "not-a-dict",
+                        "model_files": "not-a-list",
+                    },
+                    {
+                        "pid": 10,
+                        "host": "wsl",
+                        "name": "llama-server",
+                        "vram_bytes": GiB,
+                        "ports": {"bad": 8080},
+                        "llm": {
+                            "n_ctx": 4096,
+                            "segments": [{"kind": {"bad": 1}, "bytes": GiB, "exact": True}],
+                        },
+                        "model_files": [
+                            "bad-file",
+                            {"path": ["bad"], "sources": ["mapped"]},
+                            {"path": "old.gguf", "sources": ["mapped", 123]},
+                        ],
+                    },
+                ],
+                2 * GiB,
+                2 * GiB,
+            ),
+            "memory_note": "valid fallback note",
+        }
+        after = {
+            **snap(
+                [
+                    {
+                        "pid": 10,
+                        "host": "wsl",
+                        "name": "llama-server",
+                        "vram_bytes": 2 * GiB,
+                        "ports": [8080],
+                        "llm": ["not-a-dict"],
+                        "model_files": [{"path": "new.gguf", "sources": "not-a-list"}],
+                    }
+                ],
+                2 * GiB,
+                2 * GiB,
+            ),
+            "memory_note": {"bad": "note"},
+        }
+        d = diff(before, after)
+        self.assertEqual(d["memory_note"], "valid fallback note")
+        by_name = {p["name"]: p for p in d["processes"]}
+        self.assertEqual(by_name["llama-server"]["match"], "pid")
+        self.assertEqual(by_name["llama-server"]["runtime"]["n_ctx"], {"before": 4096, "after": None, "delta": None})
+        self.assertIn("unknown", by_name["llama-server"]["runtime"]["segments"])
+        self.assertEqual(by_name["llama-server"]["model_files"]["removed"],
+                         [{"path": "old.gguf", "sources": ["mapped"]}])
+        self.assertEqual(by_name["llama-server"]["model_files"]["added"],
+                         [{"path": "new.gguf", "sources": None}])
+        self.assertIsNone(by_name[None]["host"])
+        self.assertIsNone(by_name[None]["pid_before"])
+        self.assertIsNone(by_name[None]["runtime"])
+        text = to_text(d)
+        self.assertIn("valid fallback note", text)
+        self.assertIn("model file added: new.gguf []", text)
+        self.assertIn("model file removed: old.gguf [mapped]", text)
+
+    def test_malformed_host_and_name_never_falsely_pair(self):
+        # A malformed non-None host must not collapse into local (None) and pair with a valid local row.
+        bad_host = diff(
+            snap([proc(1, "foo", vram=GiB, host=None)], GiB, GiB),
+            snap([proc(1, "foo", vram=2 * GiB, host={"bad": 1})], 2 * GiB, 2 * GiB),
+        )
+        self.assertEqual(sorted(p["match"] for p in bad_host["processes"]), ["gone", "new"])
+
+        # Different malformed names must not collapse into None and pair by PID.
+        bad_names = diff(
+            snap([proc(1, {"a": 1}, vram=GiB)], GiB, GiB),
+            snap([proc(1, {"b": 2}, vram=2 * GiB)], 2 * GiB, 2 * GiB),
+        )
+        self.assertEqual(sorted(p["match"] for p in bad_names["processes"]), ["gone", "new"])
+
+        # Boolean PID must not pair with integer PID 1.
+        bool_pid = diff(
+            snap([proc(1, "foo", vram=GiB)], GiB, GiB),
+            snap([proc(True, "foo", vram=2 * GiB)], 2 * GiB, 2 * GiB),
+        )
+        self.assertEqual(bool_pid["processes"][0]["match"], "name")
+        self.assertIsNone(bool_pid["processes"][0]["pid_after"])
+
+    def test_duplicate_pid_in_after_is_not_paired(self):
+        before = [{"pid": 100, "name": "llama", "host": None}]
+        after = [
+            {"pid": 100, "name": "llama", "host": None, "vram_bytes": GiB},
+            {"pid": 100, "name": "llama", "host": None, "vram_bytes": 2 * GiB},
+        ]
+        pairs = [(b and b["pid"], a and a["pid"], h) for b, a, h in match(before, after)]
+        self.assertEqual(pairs, [(None, 100, "new"), (None, 100, "new"), (100, None, "gone")])
+
+    def test_to_text_shows_committed_delta_and_unknown_pid_marker(self):
+        MiB = 1 << 20
+        b = {
+            "gpu": "RTX",
+            "backend": "wddm",
+            "processes": [
+                {"pid": 42, "name": "app", "vram_bytes": 100 * MiB, "shared_bytes": 0, "committed_bytes": 100 * MiB},
+                {"pid": None, "name": "ghost", "vram_bytes": 100 * MiB},
+            ],
+        }
+        a = {
+            "gpu": "RTX",
+            "backend": "wddm",
+            "processes": [
+                {"pid": 42, "name": "app", "vram_bytes": 100 * MiB, "shared_bytes": 0, "committed_bytes": 500 * MiB},
+            ],
+        }
+        text = to_text(diff(b, a))
+        self.assertIn("committed memory", text)
+        self.assertNotIn(" None ", text)
+        self.assertIn("?", text)
+
+    def test_load_rejects_deeply_nested_json_as_value_error(self):
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json") as f:
+            f.write("[" * 5000 + "]" * 5000)
+            path = f.name
+        try:
+            with self.assertRaises(ValueError):
+                load(path)
+        finally:
+            os.unlink(path)
 
 
 if __name__ == "__main__":

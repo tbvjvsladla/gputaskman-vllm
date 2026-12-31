@@ -34,7 +34,7 @@ class HandyEvidence:
             return ""
         try:
             return datetime.fromisoformat(self.last_event_at).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
+        except (ValueError, OSError, OverflowError):
             return self.last_event_at
 
 

@@ -2,15 +2,15 @@
 
 **An `htop` for what's inside your GPU — extended for vLLM GPU Memory Breakdown, optional `config.yaml` endpoint/log knobs, and 3-pane TUI layout cycling.**
 
-> **Upstream Credit & Versioning Policy**: This repository is a vLLM-focused fork of [**shanselman/gputaskman**](https://github.com/shanselman/gputaskman) (`v0.4.6`, MIT License, Copyright Scott Hanselman).
-> To respect upstream versioning without bumping upstream patch numbers, releases use PEP 440 local SemVer tags on top of the upstream base: **`0.4.6+vllm.<major>.<minor>.<patch>`** (currently `0.4.6+vllm.0.1.0`).
+> **Upstream Credit & Versioning Policy**: This repository is a vLLM-focused fork of [**shanselman/gputaskman**](https://github.com/shanselman/gputaskman) (`v0.9.0`, MIT License, Copyright Scott Hanselman).
+> To respect upstream versioning without bumping upstream patch numbers, releases use PEP 440 local SemVer tags on top of the upstream base: **`0.9.0+vllm.<major>.<minor>.<patch>`** (currently `0.9.0+vllm.0.1.0`).
 > Full upstream platform documentation (Windows WDDM/TCC, Linux DRM/Ascend/ARM Mali, WSL2, macOS Metal/Intel Mac, `diff`/`compare`/`record`/`summary`/`replay`) is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 
 ---
 
 ## 한국어 빠른 시작 (Korean Quick Start)
 
-`gputaskman-vllm`은 기존 `gputaskman` v0.4.6의 모든 기능을 100% 보존하면서, **Native(venv) 및 Docker/원격 vLLM 추론 서버**의 GPU 메모리 구성을 실시간으로 시각화하기 위해 확장된 배포판입니다.
+`gputaskman-vllm`은 `gputaskman` v0.9.0(f098950)을 기반으로, **Native(venv) 및 Docker/원격 vLLM 추론 서버**의 GPU 메모리 구성을 실시간으로 시각화하기 위해 확장된 배포판입니다.
 
 ### 1) `uv`로 설치 (어느 폴더에서나 바로 실행)
 
@@ -28,11 +28,13 @@ uv tool install .
 
 ```bash
 gputaskman --version
-# gputaskman 0.4.6+vllm.0.1.0
+# gputaskman 0.9.0+vllm.0.1.0
 ```
 
 ### 2) 실행 방법 — 무설정 자동 감지 vs 임의 폴더 `--config <yaml>`
 
+- **서버 범위** — 기본 실행은 환경변수나 현재 폴더·홈의 YAML을 자동으로 읽지 않습니다. `--config`를 사용하면 YAML에 지정한 vLLM 서버만 상세 관측합니다. 다른 서버도 일반 프로세스로 표시하며 측정한 메모리는 장치 합계에 남습니다.
+- **설정 관리** — 저장소에서는 [usr_config/example.yaml](usr_config/example.yaml)을 `usr_config/local.yaml`로 복사하고 수정한 뒤 `gputaskman --config usr_config/local.yaml`로 실행하세요. 예제 외에는 해당 폴더에서 Git이 무시합니다. 다른 경로에서는 그 위치의 Git 설정이 적용됩니다.
 - **무설정 자동 감지 (Native venv vLLM)** — 로컬 `VLLM::EngineCore` → 부모 `vllm serve` 포트 및 `/proc/<pid>/fd/{1,2}` 로그를 자동 감지합니다:
   ```bash
   gputaskman
@@ -41,7 +43,6 @@ gputaskman --version
   ```bash
   cat <<'EOF' > /tmp/my_vllm.yaml
   vllm:
-    auto_detect: true
     endpoints:
       - name: local-vllm
         url: http://127.0.0.1:8000
@@ -70,7 +71,7 @@ gputaskman --version
 
 ---
 
-## What's New in `gputaskman-vllm` (`0.4.6+vllm.0.1.0`)
+## What's New in `gputaskman-vllm` (`0.9.0+vllm.0.1.0`)
 
 ### 1. Non-Invasive Strategy B vLLM Memory Breakdown (TUI + Additive `--json`/`--once`)
 
@@ -99,7 +100,7 @@ Sources: NVML + Init Profile + Metrics
 #### Strict Provenance Rules (Inherited from `AGENTS.md`)
 - **Unknown is never `0`**: Unmeasurable values (`Activation Current`, `Active Requests KV`) remain `N/A` in TUI/text and `null` in JSON (`confidence: "unavailable"`).
 - **No double-counting**: `KV Cache Used + KV Cache Unused == KV Cache Allocated`. `Activation Peak` is explicitly labeled `[Init peak, NOT current]` and never misrepresented as live current activation.
-- **Per-field metadata**: Every `--json` vLLM process carries an additive `llm.vllm_memory` object with `data_sources`, `measurement_timestamps`, `measurement_confidence` (`measured` | `init_profile` | `derived` | `unavailable`), and `stale` flags. Existing `diff`, `summary`, `replay`, and `record` schemas remain 100% compatible.
+- **Per-field metadata**: Every monitored `--json` vLLM process carries an additive `llm.vllm_memory` object with `data_sources`, `measurement_timestamps`, `measurement_confidence` (`measured` | `init_profile` | `derived` | `unavailable`), and `stale` flags.
 - **vLLM V1 real-world fixes**:
   - Matches HuggingFace Hub cache snapshot `model_name` labels in `/metrics` against `--served-model-name` aliases from `/v1/models`.
   - Handles `VLLM::EngineCore` internal ephemeral ZMQ/RPC ports (`>= 32768`) without blocking parent `vllm serve` auto-detection.
@@ -112,13 +113,13 @@ Sources: NVML + Init Profile + Metrics
 
 ### 2. Optional `config.yaml` Knob (Works From Any Directory & Docker/Remote Topologies)
 
-See [gputaskman.yaml.example](gputaskman.yaml.example) for a complete template.
+Start with [usr_config/example.yaml](usr_config/example.yaml). Copy it to `usr_config/local.yaml` before editing. Only the example is tracked there. The original [template](gputaskman.yaml.example) is also available.
 
-**Config discovery priority** (when `--config` is not passed, absence of config files falls back silently to 100% zero-config auto-detection):
-1. `--config <path>` (CLI option; also supported on `gputaskman record --config <path>`)
-2. `GPUTASKMAN_CONFIG` environment variable
-3. `./gputaskman.yaml` (current working directory)
-4. `~/.config/gputaskman/config.yaml`
+- Without `--config`, the CLI discovers local servers. It ignores `GPUTASKMAN_CONFIG`, the working directory and home settings.
+- `--config PATH` limits vLLM details to the specified endpoints, even if a legacy file says `auto_detect: true`. This also applies to `--once`, `--json` and `record --config PATH`. Other GPU processes keep their measured memory.
+- Set a unique URL and `log_path` or `docker_container` per server. Shared `log_paths` are used only for a single endpoint. A unique local port or explicit `match_pid` links the server to a process. A model name alone cannot establish ownership. Use `match_model` to filter the advertised models.
+- The separate upstream `--vllm-endpoint HOST_PID=http://127.0.0.1:PORT` option reports a user-supplied association. It cannot be combined with `--config`.
+- See the [upstream guide](docs/DEEP-DIVE.md) for sensor diagnostics, multi-GPU displays, triggered capture, VRAM growth analysis and offline replay. Upstream installation and release instructions refer to the original distribution.
 
 **Path & Topology stability**:
 - Relative `log_path` / `log_paths` entries inside a YAML file are resolved relative to **that YAML file's directory**, so `gputaskman --config /any/folder/vllm.yaml` works regardless of your current working directory.
@@ -189,7 +190,7 @@ uv run --locked python -B tools/live_e2e_vllm.py --verify
 
 ### Live Hardware Validation
 
-Validated live on **WSL2 Linux + NVIDIA GeForce RTX 4070 Laptop GPU (8,188 MiB, Driver 616.92, CUDA 13.4)** against **Native vLLM 0.34.0** (`Qwen/Qwen2.5-0.5B-Instruct`, FP16, `max-model-len 2048`, `gpu-memory-utilization 0.65`, `--enable-prefix-caching`, `VLLM_LOGGING_LEVEL=DEBUG`) across Idle, Single Request, Concurrent + Prefix Cache, Zero-Config Auto-detect, Explicit `--config` YAML, Fault/503 Fallback, and `gputaskman diff`.
+The previous 0.4.6-based fork was validated live on **WSL2 Linux + NVIDIA GeForce RTX 4070 Laptop GPU (8,188 MiB, Driver 616.92, CUDA 13.4)** against **Native vLLM 0.34.0** (`Qwen/Qwen2.5-0.5B-Instruct`, FP16, `max-model-len 2048`, `gpu-memory-utilization 0.65`, `--enable-prefix-caching`, `VLLM_LOGGING_LEVEL=DEBUG`) across Idle, Single Request, Concurrent + Prefix Cache, Zero-Config Auto-detect, Explicit `--config` YAML, Fault/503 Fallback, and `gputaskman diff`.
 
 ---
 

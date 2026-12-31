@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -546,6 +547,20 @@ class ParseTests(unittest.TestCase):
     def test_parse_fdinfo_non_drm(self):
         self.assertIsNone(drm.parse_fdinfo("pos:\t0\nflags:\t02\nmnt_id:\t28\n"))
 
+    def test_radeon_fdinfo_counters_remain_unknown(self):
+        info = drm.parse_fdinfo(
+            "drm-driver:\tradeon\n"
+            "drm-client-id:\t7\n"
+            "drm-pdev:\t0000:01:00.0\n"
+            "drm-resident-vram:\t8 MiB\n"
+            "drm-engine-gfx:\t100 ns\n"
+        )
+        self.assertEqual(info["driver"], "radeon")
+        self.assertIsNone(info["vram"])
+        self.assertIsNone(info["gtt"])
+        self.assertIsNone(info["shared"])
+        self.assertIsNone(info["engines"])
+
     def test_parse_fdinfo_resident_fallback(self):
         info = drm.parse_fdinfo(
             "drm-driver:\tamdgpu\n"
@@ -634,6 +649,40 @@ class CardsTests(unittest.TestCase):
             self.assertEqual(adapters[1].shared_system, 3 * GiB)
             self.assertFalse(any(a.software for a in adapters))
 
+    def test_radeon_cards_are_detected_without_memory_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = _make_card(root, "card0", "0000:01:00.0", 0x1002, 0x9640, 512 * MiB,
+                             driver="radeon", gtt=2 * GiB, apu=True)
+            (dev / "mem_info_vram_used").write_text(str(256 * MiB))
+
+            (card,) = drm.cards(str(root / "drm"))
+            (adapter,) = drm.adapters([card])
+
+            self.assertEqual(card.driver, "radeon")
+            self.assertFalse(card.integrated)
+            self.assertEqual(card.vram_total, 0)
+            self.assertEqual(adapter.dedicated_vram, 0)
+            self.assertEqual(adapter.shared_system, 0)
+
+    def test_radeon_adapter_counters_ignore_untrusted_memory_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            radeon = _make_card(root, "card0", "0000:01:00.0", 0x1002, 0x9640, 512 * MiB,
+                                driver="radeon", gtt=2 * GiB)
+            amd = _make_card(root, "card1", "0000:02:00.0", 0x1002, 0x7550, 16 * GiB)
+            for dev in (radeon, amd):
+                (dev / "mem_info_vram_used").write_text(str(256 * MiB))
+                (dev / "mem_info_gtt_used").write_text(str(128 * MiB))
+            found = drm.cards(str(root / "drm"))
+            counters = drm.DrmCounters(found, proc=str(root / "proc"))
+            readings = counters._adapters()
+            by_driver = {card.driver: readings[card.key] for card in found}
+            self.assertIsNone(by_driver["radeon"].dedicated)
+            self.assertIsNone(by_driver["radeon"].shared)
+            self.assertEqual(by_driver["amdgpu"].dedicated, 256 * MiB)
+            self.assertEqual(by_driver["amdgpu"].shared, 128 * MiB)
+
 
 class ReadDeviceTests(unittest.TestCase):
     def test_read_device(self):
@@ -687,6 +736,101 @@ class ReadDeviceTests(unittest.TestCase):
             self.assertEqual(d.pcie_width, 16)
             self.assertIsNone(d.enc)
             self.assertIsNone(d.dec)
+
+    def test_radeon_reports_only_hwmon_temperature_and_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp) / "card0" / "device"
+            dev.mkdir(parents=True)
+            (dev / "mem_info_vram_total").write_text(str(16 * GiB))
+            (dev / "mem_info_vram_used").write_text(str(3 * GiB))
+            (dev / "gpu_busy_percent").write_text("42\n")
+            hwmon = dev / "hwmon" / "hwmon0"
+            hwmon.mkdir(parents=True)
+            (hwmon / "temp1_input").write_text("57000\n")
+            (hwmon / "freq1_input").write_text("270000000\n")
+
+            card = _card(dev, "0000:01:00.0", name="AMD Radeon HD 7660G")
+            card.driver = "radeon"
+            d = drm.read_device(card, 0)
+
+            self.assertEqual(d.source, "AMD sysfs")
+            self.assertEqual((d.temp, d.gfx_clock), (57, 270))
+            self.assertIsNone(d.mem_total)
+            self.assertIsNone(d.mem_used)
+            self.assertIsNone(d.util_gpu)
+            self.assertIsNone(d.util_mem)
+            self.assertIsNone(d.power_w)
+            self.assertIsNone(d.mem_clock)
+
+            (hwmon / "temp1_input").write_text("bad\n")
+            (hwmon / "freq1_input").write_text("0\n")
+            d = drm.read_device(card, 0)
+            self.assertIsNone(d.temp)
+            self.assertEqual(d.gfx_clock, 0)
+            (hwmon / "freq1_input").unlink()
+            self.assertIsNone(drm.read_device(card, 0).gfx_clock)
+
+    def test_radeon_collector_reports_unknown_memory_and_displays_hwmon(self):
+        from gputaskman import collector, report
+        from gputaskman.app import GpuTaskManager
+        from gputaskman.procinfo import ProcDetail
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = _make_card(root, "card0", "0000:01:00.0", 0x1002, 0x9640, 512 * MiB,
+                             driver="radeon", gtt=2 * GiB)
+            (dev / "mem_info_vram_used").write_text(str(256 * MiB))
+            (dev / "mem_info_gtt_used").write_text(str(128 * MiB))
+            hwmon = dev / "hwmon" / "hwmon0"
+            hwmon.mkdir(parents=True)
+            (hwmon / "temp1_input").write_text("57000\n")
+            (hwmon / "freq1_input").write_text("270000000\n")
+            proc = root / "proc"
+            proc.mkdir()
+            _write_fd(proc, 10, 3, "drm-driver:\tradeon\ndrm-client-id:\t7\n"
+                                  "drm-pdev:\t0000:01:00.0\ndrm-resident-vram:\t8 MiB\n"
+                                  "drm-engine-gfx:\t100 ns\n")
+            counters = drm.DrmCounters(drm.cards(str(root / "drm")), proc=str(proc))
+            wrapper = SimpleNamespace(drm=counters, sample=counters.sample, close=counters.close)
+            inspector = Mock()
+            inspector.get.return_value = ProcDetail(pid=10, name="graphics-app")
+            with (patch.object(collector, "BACKEND", "nvml"),
+                  patch.object(collector, "GpuCounters", return_value=wrapper),
+                  patch.object(collector, "Nvml"),
+                  patch.object(collector, "AmdSmi"),
+                  patch.object(collector, "Adl"),
+                  patch.object(collector, "ProcInspector", return_value=inspector),
+                  patch.object(collector.os, "uname", return_value=SimpleNamespace(release="test"), create=True)):
+                monitor = collector.Collector(adapters=drm.adapters(counters.cards), host=False)
+                try:
+                    snap = monitor.sample()
+                finally:
+                    monitor.close()
+
+            data = json.loads(report.dump(snap, as_json=True))
+            self.assertEqual(data["backend"], "drm")
+            for key in ("vram_total", "vram_used", "shared_used", "attributed"):
+                self.assertIsNone(data[key])
+            self.assertIsNone(data["adapter"]["dedicated_vram"])
+            self.assertIsNone(data["adapter"]["shared_system"])
+            self.assertEqual(len(data["processes"]), 1)
+            process = data["processes"][0]
+            self.assertEqual(process["name"], "graphics-app")
+            self.assertFalse(process["vram_attributed"])
+            self.assertIsNone(process["vram_bytes"])
+            self.assertIsNone(process["gpu_pct"])
+            self.assertEqual(data["device"]["driver_model"], "radeon")
+            self.assertEqual((data["device"]["temp"], data["device"]["gfx_clock"]), (57, 270))
+            self.assertIsNone(data["device"]["util_gpu"])
+            self.assertIn("per-process GPU memory and load attribution are unavailable", data["counter_status"])
+
+            text = report.dump(snap, as_json=False)
+            self.assertIn("VRAM N/A / N/A", text)
+            self.assertIn("gfx 270 MHz", text)
+            self.assertIn(data["counter_status"], text)
+            tui = "\n".join(line.plain for line in GpuTaskManager().render_device(snap).renderables)
+            self.assertIn("gfx 270 MHz", tui)
+            self.assertIn(data["counter_status"], tui)
 
     def test_cpu_package_temp_prefers_package_id_0(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1064,6 +1208,28 @@ class DrmEdgeCaseTests(unittest.TestCase):
             self.assertTrue(g.attributed)
             self.assertEqual(g.dedicated, 256 * 1024 * 1024)
             self.assertEqual(g.resident_gtt, 64 * 1024)
+
+    def test_negative_shared_line_does_not_cancel_positive_shared_in_counters(self):
+        base = (
+            "drm-driver:\tamdgpu\n"
+            "drm-client-id:\t9\n"
+            "drm-pdev:\tPDEV\n"
+            "drm-resident-vram:\t2048 KiB\n"
+            "drm-shared-vram:\t1024 KiB\n"
+            "drm-shared-gtt:\t-1024 KiB\n"
+            "drm-engine-gfx:\t0 ns\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            card, proc, counters = self._counters(Path(tmp), [(100, 5, base)])
+            busy = base.replace("PDEV", card.pdev).replace(
+                "drm-engine-gfx:\t0 ns", "drm-engine-gfx:\t250000000 ns"
+            )
+            _write_fd(proc, 100, 5, busy)
+            g = counters.sample()[0][card.key][100]
+            self.assertIsNone(g.shown_vram)
+            self.assertEqual(g.resident_vram, 2048 * 1024)
+            self.assertIn("engine", g.available)
+            self.assertAlmostEqual(g.gpu_pct, 25.0, places=1)
 
     def test_any_shared_buffer_leaves_the_process_unattributed(self):
         # drm-shared-* counts by preferred placement and drm-resident-* by current placement, so resident minus
@@ -2317,6 +2483,362 @@ class IntelNoteTests(unittest.TestCase):
         self.assertEqual((window["vram_total"], window["memory_note"]), (16 * GiB, INTEL_MEMORY_NOTE))
         amd = to_dict(self._snapshot("AMD sysfs"))
         self.assertEqual((amd["vram_total"], amd["memory_note"]), (16 * GiB, None))
+
+
+class AsahiTests(unittest.TestCase):
+    # Captured on an Apple MacBook Air (M2, 2022), kernel 7.2.15+2-asahi_1: the asahi driver prints no drm-* fields.
+    NO_FDINFO = "pos:\t0\nflags:\t0400002\nmnt_id:\t30\nino:\t134\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+
+    def make_card(self, address="206400000.gpu", node=1, render=128,
+                  compatible=("apple,agx-t8112", "apple,agx-g14g"), driver="asahi"):
+        device = self.root / "devices" / address
+        device.mkdir(parents=True)
+        lines = [f"DRIVER={driver}", "OF_NAME=gpu"]
+        lines += [f"OF_COMPATIBLE_{i}={c}" for i, c in enumerate(compatible)]
+        (device / "uevent").write_text("\n".join(lines) + "\n")
+        for name in (f"card{node}", f"renderD{render}"):
+            entry = self.root / "drm" / name
+            entry.mkdir(parents=True)
+            os.symlink(device, entry / "device")
+        return device
+
+    def counters(self):
+        counters = drm.DrmCounters(drm.cards(str(self.root / "drm")), proc=str(self.proc), clock=Clock())
+        counters.scan_budget = None
+        return counters
+
+    def test_discovery_names_the_soc_and_uses_a_platform_key(self):
+        self.make_card()
+        # The display controller is a separate DRM device on another driver: not a GPU we read.
+        display = self.root / "devices" / "display-subsystem"
+        display.mkdir(parents=True)
+        (display / "uevent").write_text("DRIVER=apple-drm\n")
+        (self.root / "drm" / "card2").mkdir(parents=True)
+        os.symlink(display, self.root / "drm" / "card2" / "device")
+        found = drm.cards(str(self.root / "drm"))
+        self.assertEqual(len(found), 1)
+        card = found[0]
+        self.assertEqual(card.name, "Apple M2 GPU (G14G, asahi)")
+        self.assertEqual(card.vendor_id, drm.VENDOR_APPLE)
+        self.assertLess(card.key, 0)
+        self.assertTrue(card.integrated)
+        self.assertEqual(card.vram_total, 0)
+        self.assertEqual(card.nodes, ("card1", "renderD128"))
+        adapter = drm.adapters(found)[0]
+        self.assertEqual((adapter.dedicated_vram, adapter.shared_system), (0, 0))
+
+    def test_unknown_soc_falls_back_to_generation_or_generic(self):
+        self.make_card(compatible=("apple,agx-t9999", "apple,agx-g99x"))
+        self.assertEqual(drm.cards(str(self.root / "drm"))[0].name, "Apple GPU (G99X, asahi)")
+        self.assertEqual(drm._apple_gpu_name({}, "asahi"), "Apple GPU (asahi)")
+
+    def test_holders_are_listed_with_everything_unknown(self):
+        self.make_card()
+        _write_fd(self.proc, 10, 3, self.NO_FDINFO, target="/dev/dri/renderD128")
+        _write_fd(self.proc, 10, 4, self.NO_FDINFO, target="/dev/dri/renderD128")
+        _write_fd(self.proc, 20, 3, self.NO_FDINFO, target="/dev/dri/card1")
+        _write_fd(self.proc, 30, 3, self.NO_FDINFO, target="/dev/dri/card2")  # display controller, not the GPU
+        _write_fd(self.proc, 40, 3, "pos:\t0\n", target="/dev/null")
+        counters = self.counters()
+        procs, adapters = counters.sample()
+        rows = procs[counters.cards[0].key]
+        self.assertEqual(sorted(rows), [10, 20])
+        for gpu in rows.values():
+            self.assertFalse(gpu.attributed)  # unattributed: vram_bytes is null in JSON, never 0 (rule 2)
+            self.assertEqual(gpu.drm_reason, drm.REASON_NO_FDINFO)
+            self.assertEqual(gpu.engine_reason, drm.REASON_NO_FDINFO)
+            self.assertIsNone(gpu.resident_gtt)
+            self.assertFalse(gpu.available & {"dedicated", "shared", "engine"})
+            self.assertEqual(gpu.engines, {})
+        self.assertIsNone(adapters[counters.cards[0].key].dedicated)
+
+    def test_standard_fdinfo_would_be_read_like_mali(self):
+        # Synthetic: no asahi kernel prints these yet. If one does, the standard fields keep their meaning.
+        self.make_card()
+        text = "drm-driver:\tasahi\ndrm-client-id:\t7\ndrm-resident-memory:\t8 MiB\ndrm-shared-memory:\t0\n"
+        _write_fd(self.proc, 10, 3, text, target="/dev/dri/renderD128")
+        counters = self.counters()
+        gpu = counters.sample()[0][counters.cards[0].key][10]
+        self.assertTrue(gpu.attributed)
+        self.assertEqual(gpu.dedicated, 8 * MiB)
+        self.assertEqual(gpu.drm_reason, "")
+
+    def _maps(self, pid, *paths_and_sizes):
+        lines, start = [], 0x10000
+        for path, size in paths_and_sizes:
+            lines.append(f"{start:x}-{start + size:x} rw-s 0 00:07 134 {path}".rstrip())
+            start += size
+        (self.proc / str(pid)).mkdir(parents=True, exist_ok=True)
+        (self.proc / str(pid) / "maps").write_text("\n".join(lines) + "\n")
+
+    def test_mapped_node_bytes_are_a_display_only_estimate(self):
+        from gputaskman.report import vram_label
+
+        self.make_card()
+        _write_fd(self.proc, 10, 3, self.NO_FDINFO, target="/dev/dri/renderD128")
+        self._maps(10, ("/dev/dri/renderD128", 4 * MiB), ("/dev/dri/card1", 2 * MiB),
+                   ("/dev/dri/card2", 8 * MiB), ("/usr/lib/libGL.so", 16 * MiB), ("", 32 * MiB))
+        _write_fd(self.proc, 20, 3, self.NO_FDINFO, target="/dev/dri/renderD128")
+        self._maps(20, ("/usr/lib/libGL.so", 16 * MiB))  # holds the GPU, maps none of it
+        counters = self.counters()
+        rows = counters.sample()[0][counters.cards[0].key]
+        gpu = rows[10]
+        self.assertEqual(gpu.mapped_estimate, 6 * MiB)  # only this GPU's nodes, not the display controller's
+        self.assertFalse(gpu.attributed)
+        self.assertIsNone(gpu.shown_vram)  # never used for sorting, budgets or totals
+        self.assertEqual(vram_label(gpu), "~6 MB")
+        self.assertIsNone(rows[20].mapped_estimate)  # nothing mapped is no estimate, not 0
+        self.assertEqual(vram_label(rows[20]), "n/a")
+
+    def test_max_clock_comes_from_the_devicetree_opp_table(self):
+        dt = self.root / "dt" / "base"
+        gpu = dt / "soc" / "gpu@206400000"
+        gpu.mkdir(parents=True)
+        (gpu / "operating-points-v2").write_bytes((0x18).to_bytes(4, "big"))
+        other = dt / "opp-table-0"
+        (other / "opp00").mkdir(parents=True)
+        (other / "phandle").write_bytes((0x17).to_bytes(4, "big"))
+        (other / "opp00" / "opp-hz").write_bytes((3_000_000_000).to_bytes(8, "big"))
+        table = dt / "opp-table-gpu"
+        (table / "phandle").parent.mkdir(parents=True)
+        (table / "phandle").write_bytes((0x18).to_bytes(4, "big"))
+        for i, hz in enumerate((444_000_000, 1_398_000_000, 912_000_000)):
+            (table / f"opp0{i}").mkdir()
+            (table / f"opp0{i}" / "opp-hz").write_bytes(hz.to_bytes(8, "big"))
+        device = self.make_card()
+        os.symlink(gpu, device / "of_node")
+        card = drm.cards(str(self.root / "drm"))[0]
+        self.assertEqual(card.clock_max, 1398)
+        device_metrics = drm.read_device(card, 0)
+        self.assertEqual(device_metrics.sm_clock_max, 1398)
+        self.assertIsNone(device_metrics.sm_clock)  # the current clock is not exposed
+
+    def test_missing_opp_table_leaves_the_clock_unknown(self):
+        self.make_card()
+        self.assertIsNone(drm.cards(str(self.root / "drm"))[0].clock_max)
+
+    def test_smc_gpu_sensors_by_label(self):
+        hwmon = self.root / "hwmon"
+        smc = hwmon / "hwmon2"
+        smc.mkdir(parents=True)
+        (smc / "name").write_text("macsmc_hwmon\n")
+        for name, label, value in (("temp1", "NAND Flash Temperature", 90000), ("temp2", "GPU Temperature 1", 41500),
+                                   ("temp3", "GPU Temperature 2", 43250), ("power1", "Total System Power", 9000000),
+                                   ("power2", "GPU Power", 1250000)):
+            (smc / f"{name}_label").write_text(label + "\n")
+            (smc / f"{name}_input").write_text(f"{value}\n")
+        other = hwmon / "hwmon0"
+        other.mkdir()
+        (other / "name").write_text("macsmc_battery\n")
+        (other / "temp1_label").write_text("GPU Temperature\n")  # not the SMC sensor node
+        (other / "temp1_input").write_text("99000\n")
+        self.assertEqual(drm._smc_gpu_sensors(str(hwmon)), (43.25, 1.25))
+        (smc / "temp2_label").unlink()
+        (smc / "temp3_label").unlink()
+        (smc / "power2_label").unlink()
+        self.assertEqual(drm._smc_gpu_sensors(str(hwmon)), (None, None))  # unexported: unknown, never system power
+        self.assertEqual(drm._smc_gpu_sensors(str(self.root / "missing")), (None, None))
+
+    def test_mapped_reads_are_budgeted_and_cached_per_process(self):
+        from gputaskman.pdh import ProcGpu
+
+        now = [0.0]
+        sizes = {10: 4 * MiB, 20: 8 * MiB, 30: 0}
+        reads = []
+
+        def read(_proc, pid, _nodes):
+            reads.append(pid)
+            now[0] += 0.015  # each maps read costs 15 ms of the 20 ms budget
+            return sizes[pid]
+
+        clock = Clock()
+        counters = drm.DrmCounters([], proc=str(self.proc), clock=clock, timer=lambda: now[0])
+        self.assertEqual(counters.maps_budget, drm.MAPS_BUDGET)
+        counters._known = {pid: (str(pid * 10), [], False, True) for pid in (10, 20, 30)}
+
+        def refresh():
+            rows = {pid: ProcGpu() for pid in (10, 20, 30)}
+            counters.status = ""
+            with patch.object(drm, "_mapped_bytes", side_effect=read):
+                counters._estimate_mapped([(pid, ("renderD128",), rows[pid]) for pid in rows])
+            return {pid: row.mapped_estimate for pid, row in rows.items()}
+
+        self.assertEqual(refresh(), {10: 4 * MiB, 20: 8 * MiB, 30: None})  # 30 never read: unknown, not 0
+        self.assertEqual(reads, [10, 20])
+        self.assertIn("not re-read for 1 processes", counters.status)
+
+        reads.clear()
+        clock.t = 5
+        sizes.update({10: 6 * MiB, 20: 2 * MiB})
+        # The unread process goes first, then the longest unread; 20 keeps its last estimate.
+        self.assertEqual(refresh(), {10: 6 * MiB, 20: 8 * MiB, 30: None})  # 30 mapped nothing: still no estimate
+        self.assertEqual(reads, [30, 10])
+
+        reads.clear()
+        counters.maps_budget = 0
+        counters._known[10] = ("777", [], False, True)  # pid reused by a new process
+        counters._known[20] = ("888", [], False, True)
+        estimates = refresh()
+        self.assertEqual(len(reads), 1)  # the first is always read so the rotation advances
+        stale = ({10, 20} - set(reads)).pop()
+        self.assertIsNone(estimates[stale])  # a reused pid never inherits the old process's estimate
+
+        reads.clear()
+        counters.maps_budget = None  # one-shot output reads every holder
+        refresh()
+        self.assertEqual(sorted(reads), [10, 20, 30])
+
+    def test_platform_output_leaves_out_fields_that_do_not_apply(self):
+        from gputaskman.collector import Snapshot
+        from gputaskman.report import to_text
+        from gputaskman.telemetry import DeviceTelemetry
+        from gputaskman.app import GpuTaskManager
+
+        nv = DeviceTelemetry(index=0, source="Asahi DRM", sm_clock_max=1398, temp=41.0)
+        snap = Snapshot(taken=1, adapter=None, adapters=[], nv=nv, driver="", cuda="", vram_total=0, vram_used=None,
+                        shared_used=None, backend="drm", procs=[])
+        text = to_text(snap)
+        self.assertIn("GPU mem N/A", text)
+        self.assertIn("clock max 1398 MHz", text)
+        self.assertIn("41C", text)
+        for absent in ("PCIe", "video", "shared (in system RAM)", "mem-bandwidth", "P N/A"):
+            self.assertNotIn(absent, text)
+        panel = "\n".join(item.plain for item in GpuTaskManager().render_device(snap).renderables)
+        self.assertIn("clock max 1398 MHz", panel)
+        self.assertNotIn("PCIe", panel)
+
+    def test_device_readings_are_unknown(self):
+        self.make_card()
+        device = drm.read_device(drm.cards(str(self.root / "drm"))[0], 0)
+        self.assertEqual(device.source, "Asahi DRM")
+        self.assertIsNone(device.mem_total)
+        self.assertIsNone(device.mem_used)
+        self.assertIsNone(device.util_gpu)
+        self.assertIsNone(device.temp)
+
+
+class DrmValidationTests(unittest.TestCase):
+    def test_parse_size_rejects_negative_and_trailing_tokens(self):
+        self.assertEqual(drm.parse_size("0"), 0)
+        self.assertEqual(drm.parse_size("2048 KiB"), 2048 * 1024)
+        for bad in ("-1", "-1024 KiB", "1024 KiB extra", "1024 B trailing", "1024 bytes"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(drm.parse_size(bad))
+
+    def test_negative_shared_size_cannot_cancel_out_and_bypass_provenance_gate(self):
+        text = (
+            "drm-driver:\tamdgpu\n"
+            "drm-client-id:\t7\n"
+            "drm-pdev:\t0000:01:00.0\n"
+            "drm-resident-vram:\t2048 KiB\n"
+            "drm-resident-gtt:\t0 KiB\n"
+            "drm-resident-cpu:\t0 KiB\n"
+            "drm-shared-vram:\t1024 KiB\n"
+            "drm-shared-gtt:\t-1024 KiB\n"
+            "drm-shared-cpu:\t0 KiB\n"
+            "drm-engine-gfx:\t1000 ns\n"
+        )
+        info = drm.parse_fdinfo(text)
+        self.assertIsNotNone(info)
+        self.assertIsNone(info["shared"])
+
+    def test_negative_resident_and_client_id_stay_unknown(self):
+        amd = drm.parse_fdinfo(
+            "drm-driver:\tamdgpu\n"
+            "drm-client-id:\t-5\n"
+            "drm-pdev:\t0000:01:00.0\n"
+            "drm-resident-vram:\t-2048 KiB\n"
+            "drm-resident-gtt:\t1024 KiB extra\n"
+            "drm-resident-cpu:\t0 KiB\n"
+            "drm-shared-vram:\t0 KiB\n"
+            "drm-shared-gtt:\t0 KiB\n"
+            "drm-shared-cpu:\t0 KiB\n"
+        )
+        self.assertIsNone(amd["client_id"])
+        self.assertIsNone(amd["vram"])
+        self.assertIsNone(amd["gtt"])
+
+        i915 = drm.parse_fdinfo(
+            "drm-driver:\ti915\n"
+            "drm-client-id:\t12\n"
+            "drm-pdev:\t0000:00:02.0\n"
+            "drm-resident-system0:\t-64 KiB\n"
+            "drm-shared-system0:\t0 KiB\n"
+            "drm-engine-render:\t0 ns\n"
+        )
+        self.assertIsNone(i915["gtt"])
+
+        xe = drm.parse_fdinfo(
+            "drm-driver:\txe\n"
+            "drm-client-id:\t12\n"
+            "drm-pdev:\t0000:03:00.0\n"
+            "drm-resident-vram0:\t-64 KiB\n"
+            "drm-resident-gtt:\t0 KiB\n"
+            "drm-resident-system:\t0 KiB\n"
+            "drm-shared-vram0:\t0 KiB\n"
+            "drm-shared-gtt:\t0 KiB\n"
+            "drm-shared-system:\t0 KiB\n"
+        )
+        self.assertIsNone(xe["vram"])
+
+    def test_parse_fdinfo_rejects_negative_and_non_ns_engine_counters(self):
+        base = (
+            "drm-driver:\tamdgpu\n"
+            "drm-client-id:\t7\n"
+            "drm-pdev:\t0000:01:00.0\n"
+            "drm-resident-vram:\t1024 KiB\n"
+            "drm-resident-gtt:\t0 KiB\n"
+            "drm-resident-cpu:\t0 KiB\n"
+            "drm-shared-vram:\t0 KiB\n"
+            "drm-shared-gtt:\t0 KiB\n"
+            "drm-shared-cpu:\t0 KiB\n"
+        )
+        for bad_line in (
+            "drm-engine-gfx:\t-500 ns\n",
+            "drm-engine-gfx:\t500 us\n",
+            "drm-engine-gfx:\t500 ms\n",
+            "drm-engine-gfx:\t500 ns extra\n",
+        ):
+            with self.subTest(bad_line=bad_line):
+                info = drm.parse_fdinfo(base + bad_line)
+                self.assertIsNone(info["engines"])
+
+        # Valid nanosecond and bare-integer counters still parse.
+        valid = drm.parse_fdinfo(base + "drm-engine-gfx:\t1500 NS\ndrm-engine-compute:\t250\n")
+        self.assertEqual(valid["engines"], {"gfx": 1500, "compute": 250})
+
+    def test_mapped_bytes_rejects_reversed_or_malformed_address_ranges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_dir = Path(tmp) / "42"
+            pid_dir.mkdir()
+            maps = pid_dir / "maps"
+
+            maps.write_text(
+                "00001000-00003000 rw-s 00000000 00:06 10 /dev/dri/renderD128\n"
+                "00005000-00004000 rw-s 00000000 00:06 10 /dev/dri/renderD128\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(drm._mapped_bytes(tmp, 42, ("renderD128",)))
+
+            maps.write_text(
+                "00001000 rw-s 00000000 00:06 10 /dev/dri/renderD128\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(drm._mapped_bytes(tmp, 42, ("renderD128",)))
+
+            maps.write_text(
+                "00001000-00003000 rw-s 00000000 00:06 10 /dev/dri/renderD128\n"
+                "00004000-00005000 rw-s 00000000 00:06 10 /dev/dri/renderD128\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(drm._mapped_bytes(tmp, 42, ("renderD128",)), 0x3000)
 
 
 if __name__ == "__main__":

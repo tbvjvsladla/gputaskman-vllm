@@ -7,10 +7,11 @@ import json
 import os
 
 from .collector import ProcRow, Snapshot
-from .llm import (LOG_HISTORY_LABEL, VllmMemoryBreakdown, gb, log_buffer_text, server_gauge_text,
-                  vllm_rate_text)
+from .llm import (LOG_HISTORY_LABEL, VllmMemoryBreakdown, gb, log_buffer_text, offload_dict, offload_text,
+                  server_gauge_text, vllm_rate_text)
 from .nvml import format_metric
 from .pdh import ProcGpu
+from .procinfo import VLLM_PIPELINE_NOTE
 from .tcc import TccAdapter
 
 
@@ -52,8 +53,25 @@ def vram_mark(inferred_by: object) -> str:
 
 
 def vram_label(g: ProcGpu) -> str:
-    """Measured size; '*' / '?' when the size is exact but which local process owns it is inferred."""
-    return "n/a" if g.shown_vram is None else gb(g.shown_vram) + vram_mark(g.inferred_by)
+    """Measured size; '*' / '?' when the size is exact but which local process owns it is inferred;
+    '~' before an estimate (CPU-mapped DRM bytes where the driver has no fdinfo)."""
+    if g.shown_vram is None:
+        return "~" + gb(g.mapped_estimate) if g.mapped_estimate is not None else "n/a"
+    return gb(g.shown_vram) + vram_mark(g.inferred_by)
+
+
+# Platform GPUs (unified system memory, no PCIe bus): PCIe, video/memory clocks, P-states, power limits and a
+# separate "shared" bucket don't exist, so those fields are left out instead of shown as N/A.
+PLATFORM_SOURCES = ("Asahi DRM", "Mali DRM")
+
+
+def unified_platform(s: Snapshot) -> bool:
+    return s.backend == "drm" and s.nv is not None and s.nv.source in PLATFORM_SOURCES
+
+
+MAPPED_NOTE = ("~ estimate: the GPU buffers this process has mapped for CPU access (/proc/<pid>/maps), because the "
+               "driver publishes no per-process memory. Unmapped buffers are missing and shared buffers can appear "
+               "under several processes, so these are never added up.")
 
 
 def wddm_fallback_note(g: ProcGpu) -> str:
@@ -93,6 +111,8 @@ DRM_NOTES = {
     "primary": ("VRAM n/a: this process opened the GPU through /dev/dri/card*, which root-owned services such as "
                 "logind may also hold where a normal user can't see them; run as root to check."),
     "incomplete": "VRAM and GPU% n/a: some of this process's file descriptors or fdinfo couldn't be read.",
+    "no_fdinfo": ("GPU% n/a and memory not measured: this process holds the GPU, but its driver (asahi) publishes "
+                  "no DRM fdinfo, so its memory and engine time can't be read."),
     "partial_scan": ("VRAM and GPU% n/a this refresh: the scan budget ran out before every process's fds were "
                      "listed, so another holder of this DRM client can't be ruled out."),
 }
@@ -146,6 +166,47 @@ def intel_memory_note(s: Snapshot) -> str:
 def vram_total_label(s: Snapshot) -> str:
     """A total of 0 means unknown (an Intel iGPU, or a card whose memory window can't be read), not 0 bytes."""
     return gb(s.vram_total) if s.vram_total else "N/A"
+
+
+def numa_note(s: Snapshot) -> str:
+    note = "GPU-reachable CPU RAM includes ordinary process memory. /proc/PID/numa_maps cannot show GPU access."
+    if s.c2c and s.c2c.hbm_status == "online":
+        note += " Mapped HBM may overlap NVML VRAM."
+    return note
+
+
+def _numa_size(size: int | None) -> str:
+    if size is None:
+        return "n/a"
+    return "<1 MB" if 0 < size < 1 << 20 else gb(size)
+
+
+def _node_sizes(nodes: dict[int, int] | None) -> str:
+    return ", ".join(f"N{i} {_numa_size(n)}" for i, n in sorted((nodes or {}).items())) or "n/a"
+
+
+def c2c_line(s: Snapshot) -> str:
+    c = s.c2c
+    if c is None:
+        return ""
+    hbm = (f"HBM on NUMA node N{c.hbm_node}" if c.hbm_node is not None else
+           "HBM not visible as a NUMA node" if c.hbm_status == "not_exposed" else "HBM NUMA node unknown")
+    reason = f" ({c.reason})" if c.reason else ""
+    return f"C2C   CPU capacity {_node_sizes(c.cpu_total_bytes)}   {hbm}{reason}"
+
+
+def numa_line(s: Snapshot, row: ProcRow) -> str:
+    n = row.numa
+    if s.c2c is None or row.host or n is None:
+        return ""
+    line = f"NUMA resident mappings   CPU RAM {_node_sizes(n.cpu_bytes)}"
+    if s.c2c.hbm_status == "online":
+        line += f"   mapped HBM {_numa_size(n.hbm_bytes)}"
+    if n.reason:
+        line += f" ({n.reason})"
+    if n.sampled_at is not None and s.taken > n.sampled_at:
+        line += f" (cached {s.taken - n.sampled_at:.1f}s ago)"
+    return line
 
 
 def _server_dict(server) -> dict:
@@ -331,11 +392,15 @@ def _vllm_breakdown_text(bd: VllmMemoryBreakdown, seen_notes: set[str]) -> list[
 def to_dict(s: Snapshot) -> dict:
     nv = dataclasses.asdict(s.nv) if s.nv else None
     adapter = dataclasses.asdict(s.adapter) if s.adapter else None
-    if isinstance(s.adapter, TccAdapter):
-        adapter["pci_domain"] = s.adapter.pci_domain
+    if adapter is not None and s.backend == "drm" and s.nv and s.nv.driver_model == "radeon":
+        adapter["dedicated_vram"] = None
+        adapter["shared_system"] = None
+    if s.backend == "wddm" and s.adapter and s.adapter.pci_location:
+        adapter["pci_domain"], adapter["pci_address"] = s.adapter.pci_location
     procs = []
     for p in s.procs:
         wddm = has_wddm_counters(s, p)
+        pdh = wddm and (s.mcdm_pdh or not isinstance(s.adapter, TccAdapter))
         engines = has_engine_counters(s, p)
         item = {
             "pid": p.pid, "host": p.origin if p.host else None, "name": p.name, "kind": p.kind, "runtimes": p.detail.runtimes,
@@ -348,17 +413,18 @@ def to_dict(s: Snapshot) -> dict:
             "gtt_resident_bytes": (int(p.gpu.resident_gtt) if s.backend == "drm" and not p.host
                                    and p.gpu.resident_gtt is not None else None),
             "vram_unattributed_reason": p.gpu.drm_reason or None if s.backend == "drm" and not p.host else None,
+            # An estimate, not attributed bytes: never summed (see MAPPED_NOTE).
+            "vram_mapped_estimate_bytes": (int(p.gpu.mapped_estimate) if s.backend == "drm" and not p.host
+                                           and p.gpu.mapped_estimate is not None else None),
             "shared_bytes": int(p.gpu.shared) if has_shared_counters(s, p) else None,
             "wddm_dedicated_usage_bytes": (int(p.gpu.wddm_dedicated_usage)
                                            if p.gpu.wddm_dedicated_usage is not None else None),
             "wddm_shared_usage_bytes": (int(p.gpu.wddm_shared_usage)
                                         if p.gpu.wddm_shared_usage is not None else None),
             "vram_counter_source": ("Dedicated Usage" if p.gpu.wddm_dedicated_usage is not None else
-                                    "Local Usage" if wddm and not isinstance(s.adapter, TccAdapter)
-                                    and "dedicated" in p.gpu.available else None),
+                                    "Local Usage" if pdh and "dedicated" in p.gpu.available else None),
             "shared_counter_source": ("Shared Usage" if p.gpu.wddm_shared_usage is not None else
-                                      "Non Local Usage" if wddm and not isinstance(s.adapter, TccAdapter)
-                                      and "shared" in p.gpu.available else None),
+                                      "Non Local Usage" if pdh and "shared" in p.gpu.available else None),
             "committed_bytes": int(p.gpu.committed) if wddm and "committed" in p.gpu.available else None,
             "paged_out_bytes": int(p.gpu.paged_out) if wddm and p.gpu.paged_available else None,
             "graphics_swapped_bytes": (int(p.gpu.graphics_swapped) if s.backend == "metal" and p.gpu.attributed
@@ -370,6 +436,14 @@ def to_dict(s: Snapshot) -> dict:
             "model_files": [dataclasses.asdict(m) for m in p.detail.models],
             "installed_models": [dataclasses.asdict(m) for m in p.detail.candidates],
         }
+        if s.c2c and not p.host and p.numa is not None:
+            item["numa"] = dataclasses.asdict(p.numa)
+        if p.detail.mlx_arg:
+            item["mlx_model"] = p.detail.mlx_arg
+        if p.detail.torch_arg:
+            item["torch_model"] = p.detail.torch_arg
+        if not p.llm and p.detail.vllm_pipeline_worker:
+            item["vllm_note"] = VLLM_PIPELINE_NOTE
         if p.handy:
             item["handy"] = dataclasses.asdict(p.handy)
         if p.llm:
@@ -382,14 +456,16 @@ def to_dict(s: Snapshot) -> dict:
                             "quant": g.quant, "layers": g.n_layers, "ctx_train": g.ctx_train,
                             "gpu_weight_bytes": g.gpu_weight_bytes(),
                             "sources": p.llm.files[i].sources if i < len(p.llm.files) else [],
+                            "source_files": p.llm.observed_files(i),
                             "store_name": p.llm.files[i].store_name if i < len(p.llm.files) else None}
                            for i, g in enumerate(p.llm.models)],
                 "segments": [dataclasses.asdict(x) for x in p.llm.segments],
                 "kv_bytes_per_token": p.llm.kv_per_token, "n_ctx": p.llm.n_ctx, "flags": p.llm.flags,
+                "offload": offload_dict(p.llm.offload),
                 "server": server,
                 "server_source": p.llm.server_source,
                 "log_source": p.llm.log_source,
-                "log_history": [{"device": record.device, "kind": record.kind, "bytes": record.bytes,
+                "log_history": [{"device": record.device, "tier": record.tier, "kind": record.kind, "bytes": record.bytes,
                                  "timestamp": record.timestamp, "timestamp_issue": record.timestamp_issue}
                                 for record in p.llm.log],
                 "notes": p.llm.notes,
@@ -398,17 +474,36 @@ def to_dict(s: Snapshot) -> dict:
                 llm_dict["vllm_memory"] = dataclasses.asdict(p.llm.vllm_breakdown)
             item["llm"] = llm_dict
         procs.append(item)
-    return {
+    data = {
         "taken": s.taken, "gpu": s.adapter.name if s.adapter else None, "driver": s.driver, "cuda": s.cuda,
         "adapter": adapter,
         "vram_total": s.vram_total or None, "vram_used": s.vram_used, "shared_used": s.shared_used,
         "attributed": s.attributed, "backend": s.backend, "shared_is_spill": s.shared_is_spill,
         "host_status": s.host_status or None,
         "process_status": s.process_status or None,
-        "memory_note": intel_memory_note(s) or None,
+        "memory_note": intel_memory_note(s) or s.c2c_note or None, "c2c_enabled": s.c2c_enabled,
         "counter_status": s.counter_status or None, "counter_adapter_matched": s.counter_adapter_matched,
         "wsl_split": s.wsl_split or None, "device": nv, "processes": procs,
     }
+    if s.c2c is not None:
+        data["c2c"] = dataclasses.asdict(s.c2c)
+    if s.vllm_endpoints:
+        data["vllm_endpoints"] = [
+            {"host_pid": reading.host_pid, "endpoint": reading.endpoint, "association": "user-supplied",
+             "unavailable_reason": reading.unavailable_reason,
+             "server": _server_dict(reading.server) if reading.server is not None else None}
+            for reading in s.vllm_endpoints
+        ]
+    return data
+
+
+def platform_device_line(nv) -> str:
+    """GPU load, temperature, power and clock: the fields a platform GPU has, unknown ones as N/A."""
+    clock = f"{format_metric(nv.sm_clock)}/{format_metric(nv.sm_clock_max)} MHz"
+    if nv.sm_clock is None and nv.sm_clock_max is not None:
+        clock = f"max {nv.sm_clock_max} MHz"
+    return (f"GPU {format_metric(nv.util_gpu, unit='%')}  {format_metric(nv.temp, '.0f', unit='C')}  "
+            f"{format_metric(nv.power_w, '.1f')} W  clock {clock}")
 
 
 def to_text(s: Snapshot, limit: int = 30) -> str:
@@ -430,18 +525,24 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         out.append(f"{name}{info}  {nv.driver_model if nv else ''}")
         used = gb(s.vram_used) if s.vram_used is not None else "N/A"
         shared = gb(s.shared_used) if s.shared_used is not None else "N/A"
-        memory = f"VRAM {used} / {vram_total_label(s)}"
-        if s.backend in ("wddm", "drm") or s.host_data:
+        memory = f"{'GPU mem' if unified_platform(s) else 'VRAM'} {used} / {vram_total_label(s)}"
+        if (s.backend in ("wddm", "drm") or s.host_data) and not unified_platform(s):
             memory += f"   shared (in system RAM) {shared}"
         out.append(memory)
     if s.backend == "wsl":
         out.append(wsl_note(s))
+    if line := c2c_line(s):
+        out.extend((line, numa_note(s)))
     if intel_memory_note(s):
         out.append(intel_memory_note(s))
     if s.counter_status:
         out.append(s.counter_status)
+    if s.c2c_note:
+        out.append(s.c2c_note)
     if nv and nv.source == "Windows WDDM":
         out.append(f"GPU {format_metric(nv.util_gpu, unit='%')}  ({WDDM_DEVICE_NOTE})")
+    elif nv and unified_platform(s):
+        out.append(platform_device_line(nv))
     elif nv and s.backend != "metal":
         rx = nv.pcie_rx_kbs / 1024 if nv.pcie_rx_kbs is not None else None
         tx = nv.pcie_tx_kbs / 1024 if nv.pcie_tx_kbs is not None else None
@@ -468,7 +569,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         wddm = has_wddm_counters(s, p)
         shared = gb(p.gpu.shared) if has_shared_counters(s, p) and p.gpu.shared >= 1 << 20 else ""
         paged = gb(p.gpu.paged_out) if wddm and p.gpu.paged_out >= 1 << 20 else ""
-        if (wddm or (s.backend == "drm" and not p.host)) and "shared" not in p.gpu.available:
+        if (wddm or (s.backend == "drm" and not p.host)) and "shared" not in p.gpu.available and not unified_platform(s):
             shared = "N/A"
         if wddm and not p.gpu.paged_available:
             paged = "N/A"
@@ -478,8 +579,12 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         pct = f"{p.gpu.gpu_pct:.0f}" if has_engine_counters(s, p) else "n/a"
         out.append(f"{pid:>{w}}  {p.name[:24]:<24} {p.kind:<10} {p.runtime[:24]:<24} {vram_label(p.gpu):>9} {shared:>8} "
                    f"{paged:>8} {pct:>5}  {p.inside}")
+        if line := numa_line(s, p):
+            out.append(" " * (w + 2) + line)
     if any(p.gpu.inferred_by == "consistent" for p in shown):
         out.append(INFERRED_NOTE)
+    if any(p.gpu.mapped_estimate is not None and p.gpu.shown_vram is None for p in shown):
+        out.append(MAPPED_NOTE)
     if any(p.gpu.inferred_by == "order" for p in shown):
         out.append(ORDER_NOTE)
     if s.backend == "nvml":
@@ -509,11 +614,16 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                            f"at {p.handy.last_event_local} (runtime-reported history, not current GPU residency)")
         if not p.llm:
             path_args = [m for m in p.detail.models if "path-arg" in m.sources]
-            if path_args:
+            labels = p.detail.launch_labels()
+            if path_args or labels or p.detail.vllm_pipeline_worker:
                 out.append("")
                 out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
+                if p.detail.vllm_pipeline_worker:
+                    out.append(f"   {VLLM_PIPELINE_NOTE}")
                 for m in path_args:
                     out.append(f"   file: {m.store_name or m.path}  ({gb(m.size)})  evidence: {m.evidence}")
+                for label in labels:
+                    out.append(f"   launch arg: {label}")
             continue
         out.append("")
         out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
@@ -521,10 +631,12 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             kind = p.llm.kind_label(i)
             ev = p.llm.files[i].evidence if i < len(p.llm.files) else ""
             out.append(f"   {kind}: {p.llm.label(i)}  [{g.arch}, {g.params_label} params, {g.quant}, {g.n_layers} layers, "
-                       f"ctx_train {g.ctx_train}]  {os.path.basename(g.path)}  evidence: {ev}")
+                       f"ctx_train {g.ctx_train}]  {p.llm.file_label(i)}  evidence: {ev}")
         for f in p.llm.other_files:
             kind = f", {f.kind_label}" if f.kind_label else ""
             out.append(f"   file: {f.store_name or f.path}  ({gb(f.size)}{kind})  evidence: {f.evidence}")
+        for label in p.detail.launch_labels():
+            out.append(f"   launch arg: {label}")
         for seg in p.llm.segments:
             out.append(f"   {gb(seg.bytes):>9}  {seg.label}{'' if seg.exact else ''}")
         if p.llm.server:
@@ -543,6 +655,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                 out.append(f"   {gauges}")
             if rates := vllm_rate_text(sv):
                 out.append(f"   {rates}")
+        if offload_line := offload_text(p.llm.offload):
+            out.append(f"   {offload_line}")
         if p.llm.log:
             out.append(f"   {LOG_HISTORY_LABEL}: {p.llm.log_source}")
             out.extend(f"     {log_buffer_text(record, p.detail.create_time)}" for record in p.llm.log)
@@ -550,6 +664,7 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             out.append(f"   - {n}")
         if p.llm.vllm_breakdown is not None:
             out.extend(_vllm_breakdown_text(p.llm.vllm_breakdown, set(p.llm.notes)))
+    out.extend(reading.text() for reading in s.vllm_endpoints)
     return "\n".join(out)
 
 

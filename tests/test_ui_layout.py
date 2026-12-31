@@ -281,6 +281,14 @@ class VllmTwoBarBreakdownTests(unittest.IsolatedAsyncioTestCase):
                 app.apply(snap)
                 await pilot.pause()
                 text = _plain_inspector_text(app)
+                lines = app.query_one("#inspector", Static).content.renderables
+                used = next(line for line in lines if line.plain.startswith("  ■ KV Cache Used"))
+                self.assertEqual([s.style for s in used.spans[:2]], ["spring_green3", "bold spring_green3"])
+                bar = next(line for line in lines if line.plain.startswith("VRAM █"))
+                self.assertNotIn("spring_green3", [s.style for s in bar.spans])
+                peak = next(line for line in lines if line.plain.startswith("  ■ Activation Peak"))
+                self.assertEqual(peak.spans[0].style, "grey50")
+                self.assertIn("N/A", peak.plain)
                 self.assertIn("0 MB  [NVML diff, derived]", text)
                 self.assertNotIn("KV Cache Pool", text)
                 self.assertIn("0 MB  (0.0%)  [derived; includes prefix cache]", text)
@@ -288,6 +296,18 @@ class VllmTwoBarBreakdownTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("0 / 0", text)
                 self.assertIn("Activation Current", text)
                 self.assertIn("Active Requests KV", text)
+
+    def test_unsplit_kv_pool_uses_the_unused_cache_color_once(self):
+        from gputaskman.app import render_vllm_breakdown
+
+        row = _vllm_row(init_profile=VllmInitProfile(path="vllm.log", weights_bytes=GiB, kv_allocated_bytes=2 * GiB))
+        lines = render_vllm_breakdown(row.llm.vllm_breakdown, row.llm, 110)
+        legend = next(line for line in lines if "KV Cache Pool" in line.plain)
+        self.assertEqual(legend.plain.count("KV Cache"), 1)
+        marker = next(span for span in legend.spans if legend.plain[span.end:].startswith("KV Cache Pool"))
+        self.assertEqual(marker.style, "#8e6202")
+        bar = next(line for line in lines if line.plain.startswith("VRAM █"))
+        self.assertEqual([span.style for span in bar.spans].count("#8e6202"), 1)
 
     async def test_metrics_unavailable_fallback_omits_metrics_source(self):
         server = ServerInfo(

@@ -21,6 +21,7 @@ from gputaskman.cli import main
 from gputaskman.collector import Collector, Snapshot, ordered_adapters, select_adapter
 from gputaskman.dxgi import VENDOR_AMD, VENDOR_NVIDIA, Adapter
 from gputaskman.nvml import Nvml
+from gputaskman.pdh import AdapterGpu, ProcGpu
 from gputaskman.procinfo import ProcDetail
 from gputaskman.recovery import LiveCollectors
 from gputaskman.report import to_dict, to_text
@@ -146,6 +147,10 @@ class FakeNvml:
 class TccTestCase(unittest.TestCase):
     def setUp(self):
         self.api = FakeNvml()
+        self.luids = {}
+        kmt = patch.object(tcc_mod, "compute_luids", return_value=(self.luids, False))
+        kmt.start()
+        self.addCleanup(kmt.stop)
         for target, value in (("gputaskman.nvml.N", self.api), ("gputaskman.nvml._unsafe", False),
                               ("gputaskman.nvml.LOST", set()), ("gputaskman.tcc._found", None),
                               ("gputaskman.tcc._discovery_status", "")):
@@ -186,6 +191,47 @@ class DiscoveryTests(TccTestCase):
         self.assertEqual(found.pci_domain, 9)
         self.assertTrue(found.matches_pci("00000009:06:00.0"))
         self.assertFalse(found.matches_pci("00000002:06:00.0"))
+
+    def test_packed_dxgi_and_real_luid_do_not_duplicate_or_reorder_compute_gpus(self):
+        self.api.devices = [device(1, model=2, bus_id="00000004:01:00.0"),
+                            device(2, model=2, bus_id="00000009:06:02.1"), device(3)]
+        self.luids.update({(9, (6, 2, 1)): 8, (4, (1, 0, 0)): 11})
+        listed = listed_adapter(11, bus=0x401)
+        compute, tcc = tcc_adapters([listed])
+        self.assertEqual(compute.luid, 8)
+        self.assertEqual(ordered_adapters([compute, listed, tcc]), [listed, tcc, compute])
+        listed.pci_address = None
+        self.assertEqual(tcc_adapters([listed]), [compute, tcc])
+        self.luids.clear()
+        self.assertFalse(tcc_adapters([])[1].has_pdh_luid)
+        self.assertEqual(compute.luid, 8)  # the active collector keeps its old identity
+        self.assertEqual(self.names().count("nvmlInit"), 1)
+
+    def test_ambiguous_or_partial_match_never_enables_pdh(self):
+        self.api.devices = [device(1, model=2, bus_id="00000009:06:02.1")]
+        self.luids.update({(0, (6, 2, 1)): 1, (9, (6, 0, 1)): 2, (9, (6, 2, 2)): 3})
+        (unpaired,) = tcc_adapters([])
+        self.assertFalse(unpaired.has_pdh_luid)
+        self.assertIn("No unique", unpaired.identity_status)
+        self.luids[(9, (6, 2, 1))] = 8
+        self.api.devices.append(device(2, model=2, bus_id="00000009:06:02.1"))
+        tcc_mod._found = None
+        (ambiguous,) = tcc_adapters([])
+        self.assertFalse(ambiguous.has_pdh_luid)
+        self.assertEqual(self.counters(ambiguous)[0].sample(), ({}, {}))
+
+    def test_incomplete_kmt_scan_marks_only_missing_identities_unavailable(self):
+        self.api.devices = [device(bus, model=2) for bus in (1, 2, 3)]
+        self.luids.update({(0, (1, 0, 0)): 17, (0, (2, 0, 0)): None})
+        with patch.object(tcc_mod, "compute_luids", return_value=(self.luids, True)):
+            matched, ambiguous, missing = tcc_adapters([])
+        self.assertEqual(matched.luid, 17)
+        self.assertFalse(matched.kmt_unavailable)
+        self.assertFalse(ambiguous.has_pdh_luid)
+        self.assertFalse(ambiguous.kmt_unavailable)
+        self.assertIn("No unique", ambiguous.identity_status)
+        self.assertFalse(missing.has_pdh_luid)
+        self.assertTrue(missing.kmt_unavailable)
 
     def test_a_gpu_dxgi_lists_is_never_added_again(self):
         self.api.devices = [device(0x0A), device(0x0B)]
@@ -430,6 +476,17 @@ class CounterTests(TccTestCase):
                 self.assertEqual(g.available, set())
                 self.assertIsNone(g.shown_vram)
 
+    def test_mixed_available_and_hidden_entries_for_same_pid_clear_dedicated(self):
+        for order in ([(100, GiB), (100, NOT_AVAILABLE)], [(100, NOT_AVAILABLE), (100, GiB)]):
+            with self.subTest(order=order):
+                self.api.devices = [device(0x0A, used=2 * GiB, processes=order)]
+                counters, _ = self.counters()
+                g = counters.sample()[0][counters.adapter.luid][100]
+                self.assertFalse(g.attributed)
+                self.assertEqual(g.available, set())
+                self.assertEqual(g.dedicated, 0.0)
+                self.assertIsNone(g.shown_vram)
+
     def test_a_measured_zero_and_the_largest_signed_value_stay_measured(self):
         self.api.devices = [device(0x0A, processes=[(100, 0), (200, (1 << 63) - 1)])]
         counters, _ = self.counters()
@@ -584,6 +641,93 @@ class CollectorTests(TccTestCase):
     def sample(self, c):
         with patch("gputaskman.collector.BACKEND", "wddm"), patch("gputaskman.collector.sys.platform", "win32"):
             return c.sample()
+
+    def mcdm(self, pdh):
+        self.api.devices = [device(1, model=0), device(6, model=2, used=9 * GiB,
+                                                       bus_id="00000009:06:00.0", processes=[(4, NOT_AVAILABLE)])]
+        self.luids[(9, (6, 0, 0))] = 17
+        (adapter,) = tcc_adapters([])
+        with patch.object(tcc_mod, "GpuCounters", return_value=pdh):
+            return self.collector(adapter)
+
+    def test_mcdm_uses_pdh_and_selected_nvml_device_independently(self):
+        pdh = Mock(fallback_counters=set())
+        pdh.sample.return_value = (
+            {17: {20: ProcGpu(3 * GiB, 4 * GiB, 7 * GiB, {"compute": 27})},
+             18: {21: ProcGpu(GiB)}}, {17: AdapterGpu(5 * GiB, 4 * GiB)})
+        c = self.mcdm(pdh)
+        self.api.nvmlDeviceGetC2cModeInfoV = Mock(return_value=SimpleNamespace(isC2cEnabled=1))
+        s = self.sample(c)
+        self.api.nvmlDeviceGetC2cModeInfoV.assert_called_once_with("handle-06")
+        self.assertNotIn("nvmlDeviceGetComputeRunningProcesses", self.names())
+        self.assertEqual((s.vram_used, s.shared_used, s.nv.mem_used), (5 * GiB, 4 * GiB, 9 * GiB))
+        self.assertEqual(s.attributed, 3 * GiB)
+        data = to_dict(s)
+        self.assertTrue(data["c2c_enabled"])
+        self.assertFalse(data["shared_is_spill"])
+        self.assertIn("NVLink-C2C", to_text(s))
+        (row,) = data["processes"]
+        self.assertEqual((row["pid"], row["gpu_pct"], row["shared_bytes"]), (20, 27, 4 * GiB))
+        self.assertEqual((row["vram_counter_source"], row["shared_counter_source"]),
+                         ("Local Usage", "Non Local Usage"))
+        c.counters.close()
+        pdh.close.assert_called_once()
+
+    def test_partial_pdh_does_not_invent_process_bytes_or_hide_engines(self):
+        pdh = Mock(fallback_counters={"dedicated"})
+        pdh.sample.return_value = ({17: {7: ProcGpu(shared=GiB, available={"shared", "engine"},
+                                                   wddm_dedicated_usage=8 * GiB)}}, {17: AdapterGpu(shared=0)})
+        s = self.sample(self.mcdm(pdh))
+        self.assertEqual((s.vram_used, s.shared_used, s.attributed), (9 * GiB, 0, None))
+        (row,) = to_dict(s)["processes"]
+        self.assertEqual((row["vram_bytes"], row["shared_bytes"], row["gpu_pct"]), (None, GiB, 0))
+        self.assertEqual(row["vram_counter_source"], "Dedicated Usage")
+        self.assertIsNone(row["paged_out_bytes"])
+        self.assertIn("fallback", s.counter_status)
+
+    def test_adapter_only_sample_and_zero_local_usage_are_distinct(self):
+        pdh = Mock(fallback_counters=set())
+        pdh.sample.side_effect = [
+            ({}, {17: AdapterGpu(0, 0)}),
+            ({17: {7: ProcGpu(shared=GiB, available={"dedicated", "shared"})}}, {17: AdapterGpu(0, GiB)}),
+        ]
+        c = self.mcdm(pdh)
+        first = self.sample(c)
+        self.assertIsNone(first.attributed)
+        self.assertEqual((first.vram_used, first.shared_used), (0, 0))
+        second = self.sample(c)
+        self.assertEqual(second.attributed, 0)
+        (row,) = to_dict(second)["processes"]
+        self.assertEqual(row["vram_bytes"], 0)
+        self.assertIsNone(row["gpu_pct"])
+        self.assertIn("engine readings are unavailable", second.counter_status)
+
+    def test_unavailable_pdh_falls_back_without_borrowing_a_peer_or_claiming_local_usage(self):
+        pdh = Mock()
+        pdh.sample.side_effect = [OSError(), ({12: {7: ProcGpu(GiB)}}, {12: AdapterGpu(GiB)})]
+        c = self.mcdm(pdh)
+        for _ in range(2):
+            data = to_dict(self.sample(c))
+            self.assertIn("PDH counters unavailable", data["counter_status"])
+            self.assertEqual(data["vram_used"], 9 * GiB)
+            self.assertIsNone(data["attributed"])
+            (row,) = data["processes"]
+            self.assertEqual(row["pid"], 4)
+            for key in ("shared_bytes", "vram_counter_source", "gpu_pct", "vram_bytes"):
+                self.assertIsNone(row[key])
+
+    def test_unsupported_or_faulting_c2c_never_suppresses_spill(self):
+        c = self.mcdm(None)
+        self.api.nvmlDeviceGetC2cModeInfoV = Mock(side_effect=[
+            NvmlError(3), SimpleNamespace(isC2cEnabled=2), SimpleNamespace(isC2cEnabled=0), OSError()])
+        for expected in (None, None, False, None):
+            s = self.sample(c)
+            self.assertIs(s.c2c_enabled, expected)
+            self.assertTrue(s.shared_is_spill)
+            self.assertNotIn("NVLink-C2C", to_text(s))
+        self.assertTrue(nvml_mod._unsafe)
+        self.assertEqual(nvml_mod.LOST, {"00000009:06:00.0"})
+        self.assertTrue(self.sample(c).nv_lost)
 
     def test_mcdm_device_metrics_pair_by_driver_model(self):
         self.api.devices = [device(6, model=2, used=9 * GiB, bus_id="00000009:06:00.0",
@@ -768,6 +912,72 @@ class WindowsEnumerationTests(unittest.TestCase):
 
 
 class RecoveryTests(TccTestCase):
+    def mcdm_live(self):
+        self.api.devices = [device(1, model=2, bus_id="00000009:06:00.0")]
+        display = listed_adapter(2, bus=6)
+
+        def discover(**kwargs):
+            return [display, *tcc_adapters([display])]
+
+        def factory(index, *, adapters, scan_budget):
+            a = adapters[index]
+            c = Mock(adapter=a)
+            c.sample.return_value = Snapshot(1, a, adapters, None, "", "", a.dedicated_vram, 0, 0)
+            return c
+
+        live = LiveCollectors(None, collector_factory=factory, discover=discover)
+        self.addCleanup(live.close)
+        return live
+
+    def test_new_pdh_luid_keeps_slot_across_equal_bdfs_in_different_domains(self):
+        live = self.mcdm_live()
+        self.luids[(9, (6, 0, 0))] = 17
+        self.assertEqual([s.adapter.luid for s in live.sample(now=live.next_discovery)], [2, 17])
+        self.assertFalse(nvml_mod._unsafe)  # replacing a synthetic key does not signal driver loss
+
+    def test_initial_kmt_failure_allows_nvml_and_later_pdh(self):
+        with patch.object(tcc_mod, "compute_luids", return_value=({}, True)):
+            live = self.mcdm_live()
+        first = live.slots[1].adapter
+        self.assertFalse(first.has_pdh_luid)
+        self.assertIn("using NVML", first.identity_status)
+        self.luids[first.pci_location] = 17
+        self.assertEqual(live.sample(now=live.next_discovery)[1].adapter.luid, 17)
+        self.assertFalse(nvml_mod._unsafe)
+
+    def test_failed_kmt_lookup_keeps_collector_until_verified_luid_change(self):
+        key = (9, (6, 0, 0))
+        self.luids[key] = 17
+        live = self.mcdm_live()
+        original = live.slots[1].collector
+        partial = {(4, (6, 0, 0)): 11}
+        with patch.object(tcc_mod, "compute_luids", return_value=(partial, True)):
+            snap = live.sample(now=live.next_discovery)[1]
+        self.assertEqual(snap.adapter.luid, 17)
+        self.assertIn("retaining last known LUID", snap.counter_status)
+        self.assertIs(live.slots[1].collector, original)
+        self.assertFalse(nvml_mod._unsafe)
+        original.close.assert_not_called()
+        self.luids[key] = 23
+        self.assertEqual(live.sample(now=live.next_discovery)[1].adapter.luid, 23)
+        original.close.assert_called_once()
+        self.assertTrue(nvml_mod._unsafe)
+
+    def test_successful_kmt_enumeration_without_previous_luid_marks_nvml_unsafe(self):
+        self.luids[(9, (6, 0, 0))] = 17
+        live = self.mcdm_live()
+        self.luids.clear()
+        self.assertFalse(live.sample(now=live.next_discovery)[1].adapter.has_pdh_luid)
+        self.assertTrue(nvml_mod._unsafe)
+
+    def test_failed_kmt_lookup_does_not_hide_dxgi_removal(self):
+        self.luids[(9, (6, 0, 0))] = 17
+        live = self.mcdm_live()
+        live.discover = lambda **kwargs: tcc_adapters([])
+        with patch.object(tcc_mod, "compute_luids", return_value=({}, True)):
+            self.assertEqual(live.sample(now=live.next_discovery)[1].adapter.luid, 17)
+        self.assertTrue(nvml_mod._unsafe)
+
     def test_a_tcc_slot_keeps_its_collector_while_a_listed_gpu_is_re_enabled(self):
         wddm, tcc = listed_adapter(1), tcc_adapter()
         topology, created = [tcc, wddm], []

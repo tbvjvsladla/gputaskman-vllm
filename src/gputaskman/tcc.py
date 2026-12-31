@@ -1,14 +1,15 @@
-"""NVIDIA TCC/MCDM compute GPUs omitted by DXGI, discovered and sampled through NVML."""
+"""Discover TCC/MCDM GPUs through NVML and prefer PDH for MCDM GPUs with a real Windows LUID."""
 
 from __future__ import annotations
 
 import re
 import threading
+from copy import copy
 
 from . import nvml as nvml_mod
-from .dxgi import VENDOR_NVIDIA, Adapter
+from .dxgi import VENDOR_NVIDIA, Adapter, compute_luids
 from .nvml import Nvml
-from .pdh import AdapterGpu, ProcGpu
+from .pdh import AdapterGpu, GpuCounters, ProcGpu
 
 NVML_DRIVER_TCC = 1
 NVML_DRIVER_MCDM = 2
@@ -16,12 +17,14 @@ NVML_DRIVER_MCDM = 2
 
 class TccAdapter(Adapter):
     """A TCC/MCDM NVIDIA GPU, found through NVML because DXGI does not list it. JSON includes its PCI domain
-    even when device telemetry is unavailable. Its luid is made up from the PCI address, so it is the same
-    on every run (`diff` pairs adapters by it)."""
+    even when device telemetry is unavailable. Keep its stable PCI key for ordering even when a
+    compute-only Windows adapter supplies the real LUID for PDH."""
 
     def __init__(self, luid: int, name: str, vendor_id: int, dedicated_vram: int, shared_system: int, software: bool,
                  pci_address: tuple[int, int, int] | None = None, pci_domain: int = 0, driver_model: str = "TCC") -> None:
         super().__init__(luid, name, vendor_id, dedicated_vram, shared_system, software, pci_address)
+        self.pci_key = luid
+        self.kmt_unavailable = False
         self._pci_domain = pci_domain
         self.driver_model = driver_model
 
@@ -29,8 +32,16 @@ class TccAdapter(Adapter):
     def pci_domain(self) -> int:
         return self._pci_domain
 
+    @property
+    def pci_location(self):
+        return self.pci_domain, self.pci_address
+
+    @property
+    def has_pdh_luid(self) -> bool:
+        return self.driver_model == "MCDM" and self.luid != self.pci_key
+
     def matches_pci(self, value) -> bool:
-        return _pci_identity(value) == (self.pci_domain, self.pci_address)
+        return _pci_identity(value) == self.pci_location
 
 
 _lock = threading.Lock()
@@ -44,7 +55,11 @@ def _text(value) -> str:
 
 def _value(v) -> int | None:
     # NVML reports NVML_VALUE_NOT_AVAILABLE (unsigned -1) or None when a process's memory is hidden.
-    if v is None or v >= (1 << 63):
+    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+        return None
+    if v < 0 or v >= (1 << 63):
         return None
     return int(v)
 
@@ -147,12 +162,35 @@ def tcc_adapters(listed: list[Adapter]) -> list[Adapter]:
         if _found is None:
             _found = _discover()
         found = list(_found)
-    seen = {a.pci_address for a in listed if a.pci_address}
-    return [a for a in found if a.pci_domain != 0 or a.pci_address not in seen]
+    seen = {a.pci_location for a in listed}
+    missing = [a for a in found if a.pci_location not in seen]
+    luids, incomplete = compute_luids() if any(a.driver_model == "MCDM" for a in missing) else ({}, False)
+    out = []
+    for a in missing:
+        pci = a.pci_location
+        if pci in seen:
+            continue
+        seen.add(pci)
+        if a.driver_model == "MCDM":
+            a = copy(a)  # never mutate the cached NVML discovery or an active collector
+            if incomplete and pci not in luids:
+                a.kmt_unavailable = True
+                a.identity_status = "Windows compute-only adapter discovery unavailable; using NVML."
+                out.append(a)
+                continue
+            luid = luids.get(pci)
+            if luid is not None and any(b.luid == luid for b in listed):
+                continue  # already listed by DXGI, even if its PCI query failed
+            if luid is not None and sum(b.pci_key == a.pci_key for b in missing) == 1:
+                a.luid = luid
+            else:
+                a.identity_status = "No unique Windows compute-only LUID for this MCDM GPU; using NVML."
+        out.append(a)
+    return out
 
 
 class TccCounters:
-    """pdh.GpuCounters' interface for one TCC/MCDM GPU. Adapter and per-process memory come from NVML.
+    """Prefer Windows counters for a matched MCDM GPU. Otherwise use NVML alone.
     NVML documents per-process memory as unavailable under WDDM (Windows manages it); under TCC the
     NVIDIA driver does, so it is expected on TCC. An entry without it stays unknown, including on MCDM.
     Uses the collector's NVML session and never opens or closes one."""
@@ -160,35 +198,67 @@ class TccCounters:
     def __init__(self, adapter: TccAdapter, nvml: Nvml) -> None:
         self.adapter = adapter
         self.nvml = nvml
+        self.pdh = None
+        self.using_pdh = False
+        if adapter.has_pdh_luid:
+            try:
+                self.pdh = GpuCounters()
+            except (AttributeError, OSError):
+                pass
         self._handles: list | None = None  # the list `_located` was resolved from
         self._located: tuple[object, str] | None = None  # this GPU's (NVML handle, PCI bus ID)
 
     def close(self) -> None:
-        pass
+        if self.pdh is not None:
+            self.pdh.close()
 
     def _locate(self) -> tuple[object, str] | None:
         nvml = self.nvml
         if self._handles is not nvml.handles:  # Nvml.refresh() builds a new list whenever it reacquires handles
             self._handles, self._located = nvml.handles, None
         if self._located is None:
+            matches = []
             for _index, handle in self._handles:
                 pci = nvml._read(nvml_mod.N.nvmlDeviceGetPciInfo, handle)
                 bus = _text(pci.busId) if pci is not None else ""
-                if _pci_identity(bus) == (self.adapter.pci_domain, self.adapter.pci_address):
-                    self._located = (handle, bus)
-                    break
+                if nvml._faulted:
+                    nvml_mod.mark_unsafe()
+                    return None
+                if not self.adapter.matches_pci(bus):
+                    continue
+                if self.adapter.driver_model == "MCDM":
+                    model = nvml._read(nvml_mod.N.nvmlDeviceGetDriverModel, handle)
+                    if nvml._faulted:
+                        nvml_mod.mark_unsafe()
+                        return None
+                    if not model or model[0] != NVML_DRIVER_MCDM:
+                        continue
+                matches.append((handle, bus))
+                if self.adapter.driver_model == "TCC":
+                    break  # preserve TCC's single-device lookup
+            if len(matches) == 1:
+                self._located = matches[0]
         return self._located
 
     def sample(self) -> tuple[dict[int, dict[int, ProcGpu]], dict[int, AdapterGpu]]:
+        self.using_pdh = False
+        if self.pdh is not None:
+            try:
+                procs, adapters = self.pdh.sample()
+            except OSError:
+                procs, adapters = {}, {}
+            if self.adapter.luid in procs or self.adapter.luid in adapters:
+                self.using_pdh = True
+                return procs, adapters  # keep the other PDH adapters for same-PID peer checks
         nvml = self.nvml
+        nvml._faulted = False
         located = self._locate() if nvml.ok else None
-        if located is None or any(_pci_identity(bus) == (self.adapter.pci_domain, self.adapter.pci_address)
-                                  for bus in nvml_mod.LOST):
+        if located is None or any(self.adapter.matches_pci(bus) for bus in nvml_mod.LOST):
             return {}, {}
         handle, bus = located
         N = nvml_mod.N
-        nvml._faulted = False  # Nvml._read: an OSError is an access violation inside nvml.dll
-        memory = (nvml._read(N.nvmlDeviceGetMemoryInfo, handle, N.nvmlMemory_v2)
+        mem_v2 = getattr(N, "nvmlMemory_v2", None)
+        memory = ((nvml._read(N.nvmlDeviceGetMemoryInfo, handle, mem_v2) if mem_v2 is not None else None)
                   or nvml._read(N.nvmlDeviceGetMemoryInfo, handle))
         running = nvml._read(N.nvmlDeviceGetComputeRunningProcesses, handle)
         if nvml._faulted:
@@ -202,8 +272,8 @@ class TccCounters:
             g = procs.setdefault(p.pid, ProcGpu(available={"dedicated"}))
             used = _value(getattr(p, "usedGpuMemory", None))
             if used is None:
-                g.attributed, g.available = False, set()
-            else:
+                g.attributed, g.available, g.dedicated = False, set(), 0.0
+            elif g.attributed:
                 g.dedicated = max(g.dedicated, float(used))
         luid = self.adapter.luid
         return {luid: procs}, {luid: AdapterGpu(dedicated=float(memory.used))}

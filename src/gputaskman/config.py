@@ -56,7 +56,13 @@ def _validate_url(value: Any, field_name: str) -> str:
     cleaned = value.strip()
     if any(ch.isspace() for ch in cleaned):
         raise ConfigError(f"{field_name} must not contain whitespace")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        raise ConfigError(f"{field_name} contains an invalid host or port") from None
+    if not parsed.hostname or port == 0 or parsed.username is not None or parsed.query or parsed.fragment:
+        raise ConfigError(f"{field_name} requires a host and must omit credentials, query and fragment")
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ConfigError(f"{field_name} must use http or https with a host")
     return cleaned.rstrip("/")

@@ -182,17 +182,22 @@ class AmdSmi:
         d.mem_total, d.mem_used = _read_vram_bytes(self.api, self.handle, wsl=self.wsl)
         if d.mem_used is None:
             notes.append("AMD SMI VRAM usage is unavailable or outside the device total; shown as unknown.")
+        def _valid_metric(v: float | None) -> float | None:
+            if v is None or v < 0 or v in ((1 << 32) - 1, (1 << 64) - 1):
+                return None
+            return v
+
         activity = self._call("amdsmi_get_gpu_activity", self.handle)
         if isinstance(activity, dict):
-            d.util_gpu = _number(activity.get("gfx_activity"))
-            d.util_mem = _number(activity.get("umc_activity"))
+            d.util_gpu = _valid_metric(_number(activity.get("gfx_activity")))
+            d.util_mem = _valid_metric(_number(activity.get("umc_activity")))
         power = self._call("amdsmi_get_power_info", self.handle)
         if isinstance(power, dict):
-            p = _number(power.get("socket_power"))
+            p = _valid_metric(_number(power.get("socket_power")))
             if p is None:
-                p = _number(power.get("current_socket_power"))
+                p = _valid_metric(_number(power.get("current_socket_power")))
             if p is None:
-                p = _number(power.get("average_socket_power"))
+                p = _valid_metric(_number(power.get("average_socket_power")))
             d.power_w = p
             pl = _number(power.get("power_limit"))
             if pl is not None and pl > 0 and pl not in ((1 << 32) - 1, (1 << 64) - 1):
@@ -201,14 +206,14 @@ class AmdSmi:
             metrics = self._call("amdsmi_get_gpu_metrics_info", self.handle)
             if isinstance(metrics, dict):
                 if d.power_w is None:
-                    p = _number(metrics.get("current_socket_power"))
+                    p = _valid_metric(_number(metrics.get("current_socket_power")))
                     if p is None:
-                        p = _number(metrics.get("average_socket_power"))
+                        p = _valid_metric(_number(metrics.get("average_socket_power")))
                     d.power_w = p
                 if d.util_gpu is None:
-                    d.util_gpu = _number(metrics.get("average_gfx_activity"))
+                    d.util_gpu = _valid_metric(_number(metrics.get("average_gfx_activity")))
                 if d.util_mem is None:
-                    d.util_mem = _number(metrics.get("average_umc_activity"))
+                    d.util_mem = _valid_metric(_number(metrics.get("average_umc_activity")))
         if d.power_limit_w is None:
             cap = self._call("amdsmi_get_power_cap_info", self.handle, 0)
             if isinstance(cap, dict):
@@ -221,20 +226,20 @@ class AmdSmi:
         try:
             clk = self._call("amdsmi_get_clock_info", self.handle, self.api.AmdSmiClkType.GFX)
             if isinstance(clk, dict):
-                c = _number(clk.get("clk"))
-                m = _number(clk.get("max_clk"))
+                c = _valid_metric(_number(clk.get("clk")))
+                m = _valid_metric(_number(clk.get("max_clk")))
                 if c is not None:
                     d.gfx_clock = int(c)
                 if m is not None:
                     d.sm_clock_max = int(m)
             mclk = self._call("amdsmi_get_clock_info", self.handle, self.api.AmdSmiClkType.MEM)
             if isinstance(mclk, dict):
-                mc = _number(mclk.get("clk"))
+                mc = _valid_metric(_number(mclk.get("clk")))
                 if mc is not None:
                     d.mem_clock = int(mc)
             vclk = self._call("amdsmi_get_clock_info", self.handle, self.api.AmdSmiClkType.VCLK0)
             if isinstance(vclk, dict):
-                vc = _number(vclk.get("clk"))
+                vc = _valid_metric(_number(vclk.get("clk")))
                 if vc is not None:
                     d.video_clock = int(vc)
         except AttributeError:

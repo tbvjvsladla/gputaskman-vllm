@@ -13,7 +13,7 @@ from unittest.mock import patch
 from textual.widgets import DataTable, Static
 
 from gputaskman.cli import main
-from gputaskman.replay import (FIXED_INTERVAL, Playback, RecordingError, describe, load_recording,
+from gputaskman.replay import (FIXED_INTERVAL, Playback, RecordingError, _timed, describe, load_recording,
                                peak_memory_index, process_rows)
 
 GiB = 1 << 30
@@ -274,6 +274,14 @@ class PlaybackTests(unittest.TestCase):
         self.assertFalse(play.playing)
         self.assertIsNone(play.delay())
 
+    def test_timed_playback_rejects_nonfinite_and_boolean_timestamps(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, 10**400):
+            for taken in ([bad, 2.0], [-1.0, bad]):
+                with self.subTest(taken=taken):
+                    with self.assertRaises(ValueError):
+                        Playback(2, taken, timed=True, clock=self.clock)
+                    self.assertFalse(_timed(taken))
+
 
 class PeakTests(unittest.TestCase):
     def test_a_tie_uses_the_earliest_frame_and_ignores_other_memory(self):
@@ -376,6 +384,19 @@ class DisplayTests(unittest.TestCase):
                       vram_inferred_by="consistent")
         self.assertTrue(process_rows(snap(processes=[agreed]))[0][0][3].endswith("*"))
 
+    def test_mapped_estimate_is_marked_and_not_added_to_the_device_total(self):
+        holder = proc(name="niri", vram=None, vram_attributed=False, vram_mapped_estimate_bytes=3 * GiB,
+                      vram_unattributed_reason="no_fdinfo")
+        body = snap(backend="drm", processes=[holder])
+        body["attributed"] = None
+        self.assertEqual(process_rows(body)[0][0][3], "~3.00 GB")
+        text = describe(_view(), Playback(1, [1.0], timed=False), body)
+        self.assertIn("~ estimate", text)
+        self.assertIn("attributed n/a", text)
+        self.assertNotIn("15.00 GB", text)
+        measured = proc(vram=GiB, vram_mapped_estimate_bytes=3 * GiB)  # a measurement wins over the estimate
+        self.assertEqual(process_rows(snap(processes=[measured]))[0][0][3], "1.00 GB")
+
     def test_windows_fallback_values_remain_labeled_in_replay(self):
         row = proc(vram=None, vram_attributed=False, shared_bytes=None,
                    wddm_dedicated_usage_bytes=512 * (1 << 20), wddm_shared_usage_bytes=0)
@@ -404,6 +425,17 @@ class DisplayTests(unittest.TestCase):
             body = snap(processes=[row])
             self.assertEqual(process_rows(body)[0][0][3], "0 MB")
             describe(_view(), Playback(1, [1.0], timed=False), body)
+
+    def test_pci_domain_without_device_telemetry(self):
+        for adapter, expected in (
+            ({"pci_domain": 9, "pci_address": [6, 0, 0]}, "00000009:06:00.0"),
+            ({"pci_address": [0x906, 0, 0]}, "00000009:06:00.0"),  # older Windows recording
+            ({"pci_domain": 0, "pci_address": [6, 0, 0]}, "06:00.0"),
+            ({"pci_address": [6, 0, 0]}, "06:00.0"),
+        ):
+            with self.subTest(adapter=adapter):
+                body = snap(device=None, adapter=adapter)
+                self.assertIn("PCI " + expected, describe(_view(), Playback(1, [1.0], timed=False), body))
 
     def test_processes_and_gpus_follow_the_snapshot(self):
         first = snap(1.0, processes=[proc(1, "python.exe", 9 * GiB), proc(2, "ollama.exe", 2 * GiB)])
@@ -440,6 +472,164 @@ class DisplayTests(unittest.TestCase):
         self.assertNotIn("NVIDIA  NVIDIA", text)
         names = [row[1] for row in process_rows(body)[0]]
         self.assertEqual(names, ["python.exe", "ollama.exe"])
+
+
+class BaselineComparisonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "spike.jsonl")
+
+    def frame(self, taken, device, steady, worker, **extra) -> dict:
+        return snap(float(taken), vram_used=device * GiB, attributed=(steady + worker) * GiB,
+                    processes=[proc(1, "steady", steady * GiB, started_at=1.0),
+                               proc(2, "worker", worker * GiB, started_at=1.0)], **extra)
+
+    def open(self, frames=None):
+        from gputaskman import replay
+
+        if frames is None:
+            frames = [self.frame(2, 11, 9, 1), self.frame(3, 15, 9, 5), self.frame(4, 12, 9, 2)]
+        write(self.path, frames)
+        recording = load_recording(self.path)
+        self.addCleanup(recording.close)
+        playback = Playback(recording.count, recording.taken, timed=recording.timed, clock=Clock())
+        return recording, playback, replay.BaselineComparison(recording, playback)
+
+    def test_peak_and_following_frames_compare_with_the_pinned_baseline(self):
+        from gputaskman import diff
+
+        recording, playback, baseline = self.open()
+        self.assertIsNone(baseline.compare())
+        baseline.pin()
+        peak = peak_memory_index(recording.frames, playback.index)
+        self.assertEqual(peak, 1)
+        playback.pause_at(peak)
+        first, second, third = [recording.snapshot(i) for i in range(3)]
+        self.assertEqual([s["vram_used"] for s in (first, second, third)], [11 * GiB, 15 * GiB, 12 * GiB])
+
+        with patch("gputaskman.replay.diff.diff", wraps=diff.diff) as compare:
+            result = baseline.compare()
+            compare.assert_called_once_with(first, second)
+        self.assertEqual(result["device"]["vram_used"],
+                         {"before": 11 * GiB, "after": 15 * GiB, "delta": 4 * GiB})
+        self.assertEqual(result["device"]["unattributed"], {"before": GiB, "after": GiB, "delta": 0})
+        self.assertEqual([(p["name"], p["measured"]["vram_bytes"]) for p in result["processes"]], [
+            ("worker", {"before": GiB, "after": 5 * GiB, "delta": 4 * GiB}),
+            ("steady", {"before": 9 * GiB, "after": 9 * GiB, "delta": 0}),
+        ])
+
+        playback.step(1)
+        result = baseline.compare()
+        self.assertEqual(baseline.index, 0)
+        self.assertEqual(result["device"]["vram_used"]["delta"], GiB)
+        self.assertEqual([p["measured"]["vram_bytes"]["delta"] for p in result["processes"]], [GiB, 0])
+
+        playback.step(-1)
+        playback.step(-1)
+        self.assertEqual([p["measured"]["vram_bytes"]["delta"] for p in baseline.compare()["processes"]], [0, 0])
+        self.assertEqual([recording.snapshot(i) for i in range(3)], [first, second, third])
+
+    def test_repinning_a_later_frame_keeps_current_minus_baseline_direction(self):
+        _, playback, baseline = self.open()
+        playback.last()
+        baseline.pin()
+        playback.first()
+        result = baseline.compare()
+        self.assertEqual(result["device"]["vram_used"]["delta"], -GiB)
+        self.assertEqual({p["name"]: p["measured"]["vram_bytes"]["delta"] for p in result["processes"]},
+                         {"steady": 0, "worker": -GiB})
+
+    def test_largest_absolute_measured_changes_come_first_and_unknown_readings_stay_unknown(self):
+        before = snap(1.0, processes=[
+            proc(1, "shrinking", 10 * GiB),
+            proc(2, "inferred", None, vram_attributed=False, vram_inferred_bytes=GiB),
+            proc(3, "small-growth", 0),
+            proc(4, "large-growth", GiB),
+            proc(5, "gone", 8 * GiB),
+        ])
+        after = snap(2.0, vram_used=None, processes=[
+            proc(1, "shrinking", 2 * GiB),
+            proc(2, "inferred", None, vram_attributed=False, vram_inferred_bytes=12 * GiB),
+            proc(3, "small-growth", GiB),
+            proc(4, "large-growth", 5 * GiB),
+            proc(6, "new", 9 * GiB),
+        ])
+        _, playback, baseline = self.open([before, after])
+        baseline.pin()
+        playback.step(1)
+        result = baseline.compare()
+        self.assertIsNone(result["device"]["vram_used"]["delta"])
+        processes = result["processes"]
+        self.assertEqual([(p["name"], p["match"], p["measured"]["vram_bytes"]["delta"]) for p in processes],
+                         [("new", "new", None), ("shrinking", "pid", -8 * GiB), ("gone", "gone", None),
+                          ("large-growth", "pid", 4 * GiB), ("small-growth", "pid", GiB), ("inferred", "pid", None)])
+        inferred = next(p for p in processes if p["name"] == "inferred")
+        self.assertEqual(inferred["inferred"]["vram_inferred_bytes"]["delta"], 11 * GiB)
+
+    def test_large_decrease_ranks_first_and_equal_changes_keep_diff_order(self):
+        from gputaskman import diff
+
+        before = snap(1.0, processes=[
+            proc(1, "steady", 3 * GiB),
+            proc(2, "growth", GiB),
+            proc(3, "decrease", 5 * GiB),
+            proc(4, "large-decrease", 9 * GiB),
+            proc(5, "zero", 0),
+        ])
+        after = snap(2.0, processes=[
+            proc(6, "new", 12 * GiB),
+            proc(5, "zero", 0),
+            proc(4, "large-decrease", 2 * GiB),
+            proc(3, "decrease", GiB),
+            proc(2, "growth", 5 * GiB),
+            proc(1, "steady", 3 * GiB),
+        ])
+        _, playback, baseline = self.open([before, after])
+        baseline.pin()
+        playback.step(1)
+        result = baseline.compare()
+        expected = [("new", None), ("large-decrease", -7 * GiB), ("decrease", -4 * GiB), ("growth", 4 * GiB),
+                    ("zero", 0), ("steady", 0)]
+        self.assertEqual([(p["name"], p["measured"]["vram_bytes"]["delta"]) for p in result["processes"]], expected)
+        original = {p["name"]: p for p in diff.diff(before, after)["processes"]}
+        self.assertEqual({p["name"]: p for p in result["processes"]}, original)
+        self.assertEqual(baseline.compare(), result)
+
+    def test_comparison_requires_a_process_list_like_the_diff_loader(self):
+        for side in (0, 1):
+            for value in (None, {}, "abc", 3, "missing"):
+                with self.subTest(side=side, value=value):
+                    frames = [self.frame(2, 11, 9, 1), self.frame(3, 15, 9, 5)]
+                    if value == "missing":
+                        frames[side].pop("processes")
+                    else:
+                        frames[side]["processes"] = value
+                    recording, playback, baseline = self.open()
+                    baseline.pin()
+                    playback.step(1)
+                    with patch.object(recording, "snapshot", side_effect=lambda i: frames[i]):
+                        with self.assertRaisesRegex(ValueError, f"snapshot {side + 1} is not a gputaskman --json snapshot"):
+                            baseline.compare()
+                    self.assertEqual(baseline.index, 0)
+                    self.assertEqual(baseline.compare()["processes"][0]["measured"]["vram_bytes"]["delta"], 4 * GiB)
+
+    def test_conflicting_adapter_is_refused_and_weak_match_keeps_its_warning(self):
+        conflict = self.frame(3, 15, 9, 5)
+        conflict["adapter"] = dict(conflict["adapter"], pci_address=[2, 0, 0])
+        conflict["device"] = None
+        weak = self.frame(4, 12, 9, 2, adapter=None)
+        weak["device"] = None
+        _, playback, baseline = self.open([self.frame(2, 11, 9, 1), conflict, weak])
+        baseline.pin()
+        playback.step(1)
+        with self.assertRaisesRegex(ValueError, "different adapters"):
+            baseline.compare()
+        self.assertEqual(baseline.index, 0)
+        playback.step(1)
+        result = baseline.compare()
+        self.assertEqual(result["adapter_check"], "name-only")
+        self.assertTrue(result["adapter_note"])
 
 
 class UiTests(unittest.IsolatedAsyncioTestCase):
@@ -649,6 +839,326 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("no recorded time, so it is not part of a run", self.text(app))
 
 
+class ComparisonUiTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "spike.jsonl")
+
+    def frame(self, taken, device, worker, **extra):
+        return snap(taken, vram_used=None if device is None else device * GiB,
+                    attributed=(9 + worker) * GiB,
+                    processes=[proc(1, "steady", 9 * GiB, started_at=1.0),
+                               proc(2, "worker", worker * GiB, started_at=1.0)], **extra)
+
+    def app(self, frames=None):
+        from gputaskman.replay import ReplayApp
+
+        if frames is None:
+            frames = [self.frame(2.0, 11, 1), self.frame(3.0, 15, 5), self.frame(4.0, 12, 2)]
+        write(self.path, frames)
+        recording = load_recording(self.path)
+        self.addCleanup(recording.close)
+        return ReplayApp(recording)
+
+    def text(self, app) -> str:
+        content = app.query_one("#replay", Static).content
+        return content.plain if hasattr(content, "plain") else str(content)
+
+    def rows(self, app) -> list[list[str]]:
+        table = app.query_one("#procs", DataTable)
+        return [[cell.plain for cell in table.get_row_at(i)] for i in range(table.row_count)]
+
+    async def press(self, pilot, *keys):
+        await pilot.press(*keys)
+        await pilot.pause()
+
+    async def test_comparison_shortcuts_are_visible_without_scrolling(self):
+        shortcut = "b: Pin baseline | d: Compare | c: Clear baseline"
+
+        def assert_visible(app):
+            screen = [strip.text for strip in app.screen._compositor.render_strips()]
+            self.assertEqual(sum(shortcut in line for line in screen), 1, "\n".join(screen))
+            self.assertEqual(app.query_one("#replay", Static).scroll_y, 0)
+
+        for size in ((80, 30), (80, 24), (60, 24), (100, 30)):
+            with self.subTest(size=size):
+                app = self.app()
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause()
+                    assert_visible(app)
+                    await self.press(pilot, "b")
+                    assert_visible(app)
+                    await self.press(pilot, "p", "d")
+                    self.assertEqual(app.playback.index, 1)
+                    self.assertEqual(self.rows(app)[0][0], "worker")
+                    self.assertEqual(self.rows(app)[0][-1], "+4.00 GB")
+                    assert_visible(app)
+                    await self.press(pilot, "right")
+                    self.assertEqual(self.rows(app)[0][-1], "+1.00 GB")
+                    await self.press(pilot, "left", "d")
+                    self.assertIn("Snapshot: 2 / 3", self.text(app))
+                    assert_visible(app)
+                    await self.press(pilot, "c")
+                    self.assertIsNone(app.baseline.index)
+                    assert_visible(app)
+                    await pilot.resize_terminal(60, 24)
+                    await pilot.pause()
+                    assert_visible(app)
+
+    async def test_comparison_shows_recorded_collection_reasons_for_both_frames(self):
+        keys = ("counter_status", "memory_note", "host_status", "process_status", "wsl_split")
+        before = snap(2.0, processes=[], **{key: f"[bold]baseline {key}[/bold]" for key in keys})
+        after = snap(3.0, processes=[], **{key: f"[red]current {key}[/red]\x1b" for key in keys})
+        before["processes"] = [proc(1, "worker", 5 * GiB)]
+        complete = snap(4.0, processes=[proc(1, "worker", 5 * GiB)],
+                        counter_status=None, memory_note=None, host_status="",
+                        process_status=["invalid"], wsl_split={"invalid": True})
+        app = self.app([before, after, complete])
+        async with app.run_test(size=(120, 60)) as pilot:
+            await pilot.pause()
+            await self.press(pilot, "b", "right", "d")
+            text = self.text(app)
+            for key in keys:
+                self.assertIn(f"Baseline 1: [bold]baseline {key}[/bold]", text)
+                self.assertIn(f"Current 2: [red]current {key}[/red]", text)
+            self.assertNotIn("\x1b", text)
+            self.assertEqual(self.rows(app), [["worker", "1", "gone", "5.00 GB", "not listed", "N/A"]])
+
+            await self.press(pilot, "b", "right")
+            text = self.text(app)
+            for key in keys:
+                self.assertIn(f"Baseline 2: [red]current {key}[/red]", text)
+                self.assertNotIn(f"baseline {key}", text)
+                self.assertNotIn(f"Current 3: [red]current {key}[/red]", text)
+            self.assertNotIn("invalid", text)
+            self.assertEqual(self.rows(app), [["worker", "1", "new", "not listed", "5.00 GB", "N/A"]])
+
+            await self.press(pilot, "b")
+            text = self.text(app)
+            self.assertNotIn("Baseline 3:", text)
+            self.assertNotIn("Current 3:", text)
+            self.assertNotIn("[red]", text)
+
+    async def test_comparison_pauses_on_unreadable_frame_and_recovers_when_stepping(self):
+        frames = [
+            self.frame(2.0, 11, 1),
+            self.frame(102.0, 15, 5),
+            self.frame(202.0, 12, 2, gpu="Other GPU"),
+            self.frame(302.0, 12, 2),
+            self.frame(402.0, 12, 2),
+        ]
+        for failed in (0, 1):
+            with self.subTest(failed=failed):
+                app = self.app(frames)
+                async with app.run_test(size=(120, 45)) as pilot:
+                    await pilot.pause()
+                    await self.press(pilot, "b", "space")
+                    original = app.recording.snapshot
+
+                    def fail(index):
+                        if index == failed:
+                            raise OSError("read failed")
+                        return original(index)
+
+                    with patch.object(app.recording, "snapshot", side_effect=fail):
+                        await self.press(pilot, "d")
+                        self.assertTrue(app.playback.playing)
+                        app._tick()
+                        await pilot.pause()
+                        self.assertEqual(app.playback.index, 1)
+                        self.assertFalse(app.playback.playing)
+                        self.assertIsNone(app._timer)
+                        self.assertIn("Status: PAUSED", self.text(app))
+                        self.assertIn("Cannot compare snapshots 1 and 2: read failed", self.text(app))
+                        self.assertEqual(self.rows(app), [])
+
+                    await self.press(pilot, "right")
+                    self.assertIn("Cannot compare snapshots 1 and 3:", self.text(app))
+                    self.assertEqual(self.rows(app), [])
+                    await self.press(pilot, "right")
+                    self.assertEqual(self.rows(app)[0][-1], "+1.00 GB")
+                    self.assertEqual(app.baseline.index, 0)
+
+    async def test_comparison_keeps_playing_across_incompatible_frame(self):
+        app = self.app([
+            self.frame(2.0, 11, 1),
+            self.frame(102.0, 15, 5, gpu="Other GPU"),
+            self.frame(202.0, 12, 2),
+            self.frame(302.0, 12, 2),
+        ])
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.pause()
+            await self.press(pilot, "b", "space", "d")
+            app._tick()
+            await pilot.pause()
+            self.assertTrue(app.playback.playing)
+            self.assertIn("Cannot compare snapshots 1 and 2:", self.text(app))
+            app._tick()
+            await pilot.pause()
+            self.assertTrue(app.playback.playing)
+            self.assertEqual(self.rows(app)[0][-1], "+1.00 GB")
+
+    async def test_pin_peak_compare_step_repin_and_clear(self):
+        app = self.app()
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.pause()
+            await self.press(pilot, "d")
+            self.assertIn("Press b to pin a baseline first", self.text(app))
+            self.assertIn("Snapshot: 1 / 3", self.text(app))
+
+            await self.press(pilot, "b")
+            self.assertIn("Baseline: 1", self.text(app))
+            self.assertEqual(self.rows(app)[0][1], "steady")
+            await self.press(pilot, "p", "d")
+            self.assertEqual(app.playback.index, 1)
+            self.assertFalse(app.playback.playing)
+            text = self.text(app)
+            self.assertIn("Baseline: 1", text)
+            self.assertIn("Current: 2", text)
+            self.assertIn("2.000 unix", text)
+            self.assertIn("3.000 unix", text)
+            self.assertIn("Device VRAM (measured): 11.00 GB -> 15.00 GB   +4.00 GB", text)
+            self.assertIn("Unattributed (measured): 1.00 GB -> 1.00 GB   0 MB", text)
+            self.assertEqual(self.rows(app), [
+                ["worker", "2", "pid", "1.00 GB", "5.00 GB", "+4.00 GB"],
+                ["steady", "1", "pid", "9.00 GB", "9.00 GB", "0 MB"],
+            ])
+
+            await self.press(pilot, "d")
+            self.assertIn("Snapshot: 2 / 3", self.text(app))
+            self.assertIn("Baseline: 1", self.text(app))
+            await self.press(pilot, "d")
+            self.assertEqual(self.rows(app)[0][-1], "+4.00 GB")
+            await self.press(pilot, "right")
+            self.assertEqual(self.rows(app)[0][-1], "+1.00 GB")
+            await self.press(pilot, "left")
+            self.assertEqual(self.rows(app)[0][-1], "+4.00 GB")
+
+            await self.press(pilot, "end", "b", "home")
+            self.assertIn("Baseline: 3", self.text(app))
+            self.assertEqual(self.rows(app)[0][-1], "-1.00 GB")
+            await self.press(pilot, "end")
+            self.assertEqual([row[-1] for row in self.rows(app)], ["0 MB", "0 MB"])
+
+            await self.press(pilot, "c", "c")
+            self.assertIsNone(app.baseline.index)
+            self.assertIn("Snapshot: 3 / 3", self.text(app))
+            self.assertNotIn("Baseline:", self.text(app))
+            self.assertEqual(self.rows(app)[0][1], "steady")
+            self.assertEqual(len(app.query(DataTable)), 1)
+
+    async def test_comparison_controls_preserve_playback_and_restart_keeps_baseline(self):
+        app = self.app([self.frame(2.0, 11, 1), self.frame(102.0, 15, 5), self.frame(202.0, 12, 2)])
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.pause()
+            await self.press(pilot, "space")
+            timer = app._timer
+            for key in ("b", "d", "b", "c", "b", "d"):
+                await self.press(pilot, key)
+                self.assertEqual(app.playback.index, 0)
+                self.assertTrue(app.playback.playing)
+                self.assertIs(app._timer, timer)
+
+            app._tick()
+            await pilot.pause()
+            self.assertEqual(app.playback.index, 1)
+            self.assertTrue(app.playback.playing)
+            self.assertEqual(self.rows(app)[0][-1], "+4.00 GB")
+
+            from gputaskman import diff
+
+            with patch("gputaskman.replay.diff.diff", wraps=diff.diff) as compare:
+                app.refresh_view()
+                await pilot.resize_terminal(50, 30)
+                await pilot.pause()
+                compare.assert_not_called()
+            for shortcut in ("b: Pin baseline", "d: Compare", "c: Clear baseline"):
+                self.assertIn(shortcut, str(app.query_one("#comparison-shortcuts", Static).content))
+
+            await self.press(pilot, "r")
+            self.assertEqual(app.playback.index, 0)
+            self.assertTrue(app.playback.playing)
+            self.assertEqual(app.baseline.index, 0)
+            self.assertEqual([row[-1] for row in self.rows(app)], ["0 MB", "0 MB"])
+
+    async def test_unavailable_new_gone_and_literal_names_remain_visible(self):
+        before = snap(None, vram_used=None, processes=[
+            proc(1, "[bold]worker[/bold]", 0),
+            proc(2, "unknown", GiB),
+            proc(3, "gone", 2 * GiB),
+            proc(4, "reused", GiB, started_at=100.0),
+            proc(5, "duplicate", GiB),
+            proc(6, "duplicate", 2 * GiB),
+            proc(9, "renamed-pid", GiB),
+        ])
+        after = snap(3.0, vram_used=0, processes=[
+            proc(1, "[bold]worker[/bold]", 0),
+            proc(2, "unknown", None, vram_inferred_bytes=8 * GiB),
+            proc(4, "reused", 3 * GiB, started_at=200.0),
+            proc(7, "duplicate", GiB),
+            proc(8, "duplicate", 2 * GiB),
+            proc(10, "renamed-pid", GiB),
+        ])
+        app = self.app([before, after])
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.pause()
+            await self.press(pilot, "b", "right", "d")
+            self.assertIn("Baseline: 1   Recorded: n/a", self.text(app))
+            self.assertIn("Device VRAM (measured): N/A -> 0 MB   N/A", self.text(app))
+            rows = self.rows(app)
+            self.assertIn(["[bold]worker[/bold]", "1", "pid", "0 MB", "0 MB", "0 MB"], rows)
+            self.assertIn(["unknown", "2", "pid; unavailable", "1.00 GB", "N/A", "N/A"], rows)
+            self.assertIn(["gone", "3", "gone", "2.00 GB", "not listed", "N/A"], rows)
+            self.assertIn(["reused", "4", "gone", "1.00 GB", "not listed", "N/A"], rows)
+            self.assertIn(["reused", "4", "new", "not listed", "3.00 GB", "N/A"], rows)
+            self.assertIn(["renamed-pid", "9->10", "name", "1.00 GB", "1.00 GB", "0 MB"], rows)
+            self.assertEqual(sorted(row[2] for row in rows if row[0] == "duplicate"),
+                             ["gone", "gone", "new", "new"])
+
+    async def test_incompatible_and_unreadable_frames_clear_results_and_recover(self):
+        conflict = self.frame(3.0, 15, 5, gpu="[red]Other GPU[/red]")
+        weak = self.frame(4.0, 12, 2, adapter=None)
+        weak["device"] = None
+        app = self.app([self.frame(2.0, 11, 1), conflict, weak])
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.pause()
+            await self.press(pilot, "b", "d", "right")
+            self.assertIn("Cannot compare snapshots 1 and 2:", self.text(app))
+            self.assertIn("[red]Other GPU[/red]", self.text(app))
+            self.assertEqual(self.rows(app), [])
+
+            await self.press(pilot, "right")
+            self.assertIn("Warning:", self.text(app))
+            self.assertEqual(self.rows(app)[0][-1], "+1.00 GB")
+
+            original = app.recording.snapshot
+
+            def fail_current(index):
+                if index == 0:
+                    return original(index)
+                raise OSError("read failed")
+
+            with patch.object(app.recording, "snapshot", side_effect=fail_current):
+                await self.press(pilot, "left")
+                self.assertIn("Cannot compare snapshots 1 and 2: read failed", self.text(app))
+                self.assertEqual(self.rows(app), [])
+                await self.press(pilot, "right")
+                self.assertEqual(self.rows(app), [])
+
+            await self.press(pilot, "left")
+            self.assertIn("Cannot compare snapshots 1 and 2:", self.text(app))
+            await self.press(pilot, "home")
+            self.assertEqual([row[-1] for row in self.rows(app)], ["0 MB", "0 MB"])
+
+            with patch("gputaskman.replay.diff.diff", side_effect=RuntimeError("programming error")):
+                app.playback.step(1)
+                with self.assertRaisesRegex(RuntimeError, "programming error"):
+                    app.refresh_view()
+            await self.press(pilot, "c")
+            self.assertIn("Snapshot: 2 / 3", self.text(app))
+
+
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = tempfile.TemporaryDirectory()
@@ -684,6 +1194,31 @@ class CliTests(unittest.TestCase):
             main()
         self.assertIn("trailing incomplete", err.getvalue())
         os.remove(self.path)
+
+
+class ReplayHardeningTests(unittest.TestCase):
+    def test_overflowing_timestamp_gap_is_rejected_for_timed_playback(self):
+        taken = [-1e308, 1e308]
+        self.assertFalse(_timed(taken))
+        with self.assertRaises(ValueError):
+            Playback(2, taken, timed=True)
+
+    def test_pid_sanitizes_control_chars_and_rejects_non_scalar_values(self):
+        rows, _ = process_rows(snap(processes=[
+            proc(pid="\x1b[2J123\r\n", name="ansi"),
+            proc(pid="\x1b\r\n", name="ctrl-only"),
+            proc(pid=True, name="bool-pid"),
+            proc(pid={"bad": 1}, name="dict-pid", host="windows"),
+            proc(pid=[1, 2], name="list-pid", host="nvml"),
+            proc(pid=42, name="int-pid"),
+        ]))
+        by_name = {row[1]: row[0] for row in rows}
+        self.assertEqual(by_name["ansi"], "[2J123")
+        self.assertEqual(by_name["ctrl-only"], "?")
+        self.assertEqual(by_name["bool-pid"], "?")
+        self.assertEqual(by_name["dict-pid"], "W:?")
+        self.assertEqual(by_name["list-pid"], "H:?")
+        self.assertEqual(by_name["int-pid"], "42")
 
 
 def _view(count=1, taken=None, timed=False, gpus=1):

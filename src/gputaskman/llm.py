@@ -14,20 +14,24 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import hashlib
+import http.client
 import io
 import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-from .gguf import GgufInfo, is_gguf, read_gguf
-from .procinfo import SECRET_FLAGS, MappedModel, ProcDetail, file_key, make_model, target_path
+from .gguf import GgufInfo, is_gguf, merge_split, read_gguf, split_key
+from .procinfo import (VLLM_PIPELINE_NOTE, MappedModel, ProcDetail, VllmRole, file_key,
+                       is_secret_flag, make_model, target_path)
 
 MiB = 1 << 20
 KV_TYPE_BYTES = {"f32": 4, "f16": 2, "bf16": 2, "q8_0": 34 / 32, "q4_0": 18 / 32, "q4_1": 20 / 32,
@@ -37,6 +41,7 @@ _FLAGS = {
     "-c": "ctx", "--ctx-size": "ctx", "-ngl": "ngl", "--n-gpu-layers": "ngl", "--gpu-layers": "ngl",
     "-np": "parallel", "--parallel": "parallel", "-ctk": "ctk", "--cache-type-k": "ctk",
     "-ctv": "ctv", "--cache-type-v": "ctv", "--port": "port", "--log-file": "log_file",
+    "-sm": "split_mode", "--split-mode": "split_mode", "-dev": "device", "--device": "device",
 }
 _BOOL_FLAGS = {"--no-mmap": "no_mmap"}
 
@@ -61,39 +66,55 @@ def sleep_idle_enabled(cmd: list[str]) -> bool:
 
 def parse_flags(cmd: list[str]) -> dict:
     out: dict = {}
-    for i, arg in enumerate(cmd):
+    i = 0
+    while i < len(cmd):
+        arg = cmd[i]
         key, val = arg, None
         if arg.startswith("--") and "=" in arg:
             key, val = arg.split("=", 1)
+        if is_secret_flag(key):
+            i += 2 if val is None else 1
+            continue
         if key in _BOOL_FLAGS:
             out[_BOOL_FLAGS[key]] = True
-        elif key in _FLAGS:
+            i += 1
+            continue
+        if key in _FLAGS:
+            consumed = 1
             if val is None and i + 1 < len(cmd):
                 val = cmd[i + 1]
+                consumed = 2
             if val is not None:
                 name = _FLAGS[key]
                 if name in ("ctx", "ngl", "parallel", "port"):
                     try:
-                        out[name] = int(val)
+                        parsed = int(val)
+                        if name == "ngl" or parsed >= 0:
+                            out[name] = parsed
                     except ValueError:
                         if name == "ngl" and val in ("all", "auto"):
                             out[name] = -1
                 else:
                     out[name] = val
+            i += consumed
+            continue
+        i += 1
     return out
 
 
 # ---------------------------------------------------------------- runtime log history
 
-_LLAMA_BUF = re.compile(r"(\S+)\s+(model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB")
-_OLLAMA_BUF = re.compile(r'msg="(model weights|kv cache|compute graph)"\s+device=(\S+)\s+size="([\d.]+)\s*(GiB|MiB|KiB|B)"')
+# (?<!\S) lets a match start only at the beginning of a token. Without it, a long run of non-space characters made
+# (\S+) retry from every position and backtrack through the rest of the run, which is quadratic.
+_LLAMA_BUF = re.compile(r"(?<!\S)(\S+)\s+(model|KV|compute|output|RS|LoRA)\s+buffer size\s*=\s*(\d+(?:\.\d+)?)\s*MiB")
+_OLLAMA_BUF = re.compile(r'msg="(model weights|kv cache|compute graph)"\s+device=(\S+)\s+size="(\d+(?:\.\d+)?)\s*(GiB|MiB|KiB|B)"')
 _LOG_TIMESTAMP = re.compile(
     r'^\s*(?:time="?|\[)?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?'
     r'(?:Z|[+-]\d{2}:?\d{2})?)(?=[\s"\]]|$)'
 )
 _UNIT = {"GiB": 1 << 30, "MiB": 1 << 20, "KiB": 1 << 10, "B": 1}
 _KIND = {"model": "weights", "model weights": "weights", "KV": "kv", "kv cache": "kv", "RS": "kv",
-         "compute": "compute", "compute graph": "compute", "output": "compute"}
+         "compute": "compute", "compute graph": "compute", "output": "compute", "LoRA": "lora"}
 
 
 @dataclass
@@ -104,6 +125,11 @@ class LoggedBuffer:
     timestamp: str | None
     timestamp_epoch: float | None
     timestamp_issue: str | None
+    tier: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.tier:
+            self.tier = buffer_tier(self.device)
 
 
 def _log_timestamp(line: str) -> tuple[str | None, float | None, str | None]:
@@ -127,9 +153,25 @@ def _datetime_epoch(value: datetime.datetime) -> float:
     return value.timestamp()
 
 
+def buffer_tier(dev: str) -> str:
+    """Memory tier named by a llama.cpp / Ollama buffer device string.
+
+    'gpu' for device memory (CUDA0, Vulkan0, Metal, ROCm0, ...),
+    'host' for CPU or host-side buffers (CPU, CPU_Mapped, CPU_REPACK, CUDA_Host, Vulkan_Host, MMAP),
+    'remote' for RPC backend buffers (RPC[host:port]), 'unknown' for empty strings.
+    """
+    d = dev.strip().upper()
+    if not d:
+        return "unknown"
+    if d.startswith("RPC"):
+        return "remote"
+    if d.startswith("CPU") or "HOST" in d or d.startswith("MMAP"):
+        return "host"
+    return "gpu"
+
+
 def is_gpu_device(dev: str) -> bool:
-    d = dev.upper()
-    return not (d.startswith("CPU") or "HOST" in d or d.startswith("MMAP"))
+    return buffer_tier(dev) == "gpu"
 
 
 def parse_load_log(path: str) -> list[LoggedBuffer]:
@@ -159,13 +201,15 @@ def parse_load_log(path: str) -> list[LoggedBuffer]:
     for line in lines[start:]:
         m = _LLAMA_BUF.search(line)
         if m:
-            dev, kind, n = m[1].rstrip(":"), _KIND[m[2]], int(float(m[3]) * MiB)
+            dev, kind, raw_bytes = m[1].rstrip(":"), _KIND[m[2]], float(m[3]) * MiB
         else:
             m = _OLLAMA_BUF.search(line)
             if not m:
                 continue
-            dev, kind, n = m[2], _KIND[m[1]], int(float(m[3]) * _UNIT[m[4]])
-        out.append(LoggedBuffer(dev, kind, n, *_log_timestamp(line[:m.start()])))
+            dev, kind, raw_bytes = m[2], _KIND[m[1]], float(m[3]) * _UNIT[m[4]]
+        if not math.isfinite(raw_bytes):
+            continue
+        out.append(LoggedBuffer(dev, kind, int(raw_bytes), *_log_timestamp(line[:m.start()])))
     return out
 
 
@@ -691,8 +735,31 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, **kwargs) -> None:
+        super().__init__("localhost", **kwargs)
+        self.path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+        pid = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED)  # the first int of struct ucred
+        if not self.path.startswith(f"/proc/{pid}/"):
+            raise ConnectionRefusedError("another process has taken over this path")
+
+
+class _UnixHandler(urllib.request.AbstractHTTPHandler):
+    """unix://<percent-encoded path from unix_sockets()>/<request path>"""
+
+    unix_response = urllib.request.HTTPErrorProcessor.http_response  # raise on error statuses, as for http
+
+    def unix_open(self, req):
+        return self.do_open(_UnixConnection, req)
+
+
 # Stay on the selected listener, with or without credentials.
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _UnixHandler)
 
 
 UNAUTHORIZED = object()  # _get result for HTTP 401: the server wants a key
@@ -704,7 +771,7 @@ def api_key(cmd: list[str]) -> str | None:
     `--api-key` may list several comma-separated keys; any of them works. `--api-key-file` is not read: its path
     comes from another process's command line, and opening it would read a file on that process's behalf. A key
     set only through the LLAMA_API_KEY environment variable can't be seen from outside the process.
-    The key is only sent back to that process's own localhost port and is never stored or shown.
+    The key is only sent back to that process's own localhost port or socket and is never stored or shown.
     """
     for i, arg in enumerate(cmd):
         key, val = arg, None
@@ -726,10 +793,10 @@ def redact_cmdline(cmd: list[str]) -> list[str]:
         if hide:
             out.append("***")
             hide = False
-        elif arg in SECRET_FLAGS:
+        elif is_secret_flag(arg):
             out.append(arg)
             hide = True
-        elif "=" in arg and arg.split("=", 1)[0] in SECRET_FLAGS:
+        elif "=" in arg and is_secret_flag(arg.split("=", 1)[0]):
             out.append(arg.split("=", 1)[0] + "=***")
         else:
             out.append(arg)
@@ -751,6 +818,8 @@ def _get(url: str, timeout: float = 0.5, key: str | None = None):
         return None
     try:
         return json.loads(body)
+    except RecursionError:  # nested too deeply for Python's JSON parser
+        return None
     except ValueError:
         return body.decode("utf-8", "replace")
 
@@ -1217,19 +1286,30 @@ def probe_vllm_url(base_url: str, prev: ServerInfo | None = None, key: str | Non
     if models is None:
         return None
     s = ServerInfo("vllm", base, models=models, probed_at=time.time())
-    # Only after /v1/models succeeds. Never sends a key; a 401 or any failure leaves the gauges unknown.
-    metrics = _get(base + "/metrics", timeout=timeout)
-    if isinstance(metrics, str):
-        ids = [m["name"] for m in models]
-        for metric_key, value in vllm_metrics(metrics, ids, extra_model_ids=extra_model_ids).items():
-            setattr(s, metric_key, value)
-        s.cache_config = vllm_cache_config(metrics)
-        # Rates need two fresh readings for the same probe identity; prev is that identity's last success.
-        s.token_sample = vllm_token_counters(metrics, ids, time.monotonic(), extra_model_ids=extra_model_ids)
-        if s.token_sample is not None:
-            before = prev.token_sample if prev is not None and prev.kind == "vllm" else None
-            s.prompt_tok_s, s.gen_tok_s = vllm_token_rates(before, s.token_sample)
+    read_vllm_metrics(s, prev, timeout=timeout, extra_model_ids=extra_model_ids)
     return s
+
+
+def read_vllm_metrics(server: ServerInfo, prev: ServerInfo | None, *,
+                      timeout: float = 0.5, extra_model_ids=None) -> str | None:
+    """Read keyless metrics after model discovery and return the reason if metrics are unavailable."""
+    metrics = _get(server.url + "/metrics", timeout=timeout)
+    if metrics is UNAUTHORIZED:
+        return "/metrics returned HTTP 401"
+    if not isinstance(metrics, str):
+        return "/metrics is unreachable or unreadable"
+    ids = [m["name"] for m in server.models]
+    server.cache_config = vllm_cache_config(metrics)
+    gauges = vllm_metrics(metrics, ids, extra_model_ids=extra_model_ids)
+    for name, value in gauges.items():
+        setattr(server, name, value)
+    server.token_sample = vllm_token_counters(metrics, ids, time.monotonic(), extra_model_ids=extra_model_ids)
+    if server.token_sample is not None:
+        before = prev.token_sample if prev is not None and prev.kind == "vllm" else None
+        server.prompt_tok_s, server.gen_tok_s = vllm_token_rates(before, server.token_sample)
+    if all(value is None for value in gauges.values()) and server.token_sample is None:
+        return "/metrics has no usable samples for a single advertised model and engine"
+    return None
 
 
 METRICS_IDLE_SAFE_BUILD = 10519  # first llama.cpp build where GET /metrics doesn't reset the sleep timer
@@ -1237,14 +1317,16 @@ METRICS_IDLE_SAFE_BUILD = 10519  # first llama.cpp build where GET /metrics does
 
 def _llama_build(props: dict) -> int | None:
     """llama.cpp build number from /props build_info ("b12633-abc1234"), or None."""
-    match = re.match(r"b(\d+)-", str(props.get("build_info") or ""))
+    match = re.match(r"b(\d+)-", _runtime_text(props.get("build_info")) or "")
     return int(match.group(1)) if match else None
 
 
-def probe_server(port: int, prev: ServerInfo | None = None, key: str | None = None,
+def probe_server(port: int | str, prev: ServerInfo | None = None, key: str | None = None,
                  kind: str | None = None, sleep_idle: bool = False, *,
                  extra_model_ids: list[str] | tuple[str, ...] | None = None) -> ServerInfo | None:
     """Read-only GETs. Never calls inference, load or download endpoints.
+
+    port: a localhost port, or an address from unix_sockets().
 
     Returns UNAUTHORIZED when the port answers 401 and no key (or a wrong one) was sent. Probing stops there,
     so a locked server logs one rejected request per probe instead of one per endpoint.
@@ -1252,7 +1334,7 @@ def probe_server(port: int, prev: ServerInfo | None = None, key: str | None = No
     sleep_idle: the server's command line enables --sleep-idle-seconds. llama-server counts every /slots
     request as activity, so polling it would keep the model loaded forever; /slots is then never sent.
     """
-    base = f"http://127.0.0.1:{port}"
+    base = port if isinstance(port, str) else f"http://127.0.0.1:{port}"
     if kind == "foundry-local":
         response = _get(base + "/models/loaded")
         if response is UNAUTHORIZED:
@@ -1265,7 +1347,7 @@ def probe_server(port: int, prev: ServerInfo | None = None, key: str | None = No
     if props is UNAUTHORIZED:
         return UNAUTHORIZED
     if isinstance(props, dict) and ("default_generation_settings" in props or "model_path" in props):
-        s = ServerInfo("llama-server", base, model_path=_runtime_text(props.get("model_path")))
+        s = ServerInfo("llama-server", urllib.parse.unquote(base), model_path=_runtime_text(props.get("model_path")))
         dgs = props.get("default_generation_settings")
         dgs = dgs if isinstance(dgs, dict) else {}
         s.n_ctx = _runtime_int(dgs.get("n_ctx"))
@@ -1331,14 +1413,14 @@ class ServerProber:
         self._cache: dict[tuple, tuple[float, ServerInfo | None]] = {}
         self._last: dict[tuple, ServerInfo] = {}
         self._locked: set[tuple] = set()
-        self.locked: set[int] = set()  # ports whose last probe was refused with 401
+        self.locked: set[int | str] = set()  # ports whose last probe was refused with 401
 
     @staticmethod
-    def _identity(port: int, key: str | None, kind: str | None, origin: object) -> tuple:
+    def _identity(port: int | str, key: str | None, kind: str | None, origin: object) -> tuple:
         # Never retain the key itself; authenticated own-port results cannot satisfy a parent probe.
         return port, kind, origin, hashlib.sha256(key.encode()).digest() if key else None
 
-    def get(self, ports: list[int], key: str | None = None, *, kind: str | None = None,
+    def get(self, ports: list[int | str], key: str | None = None, *, kind: str | None = None,
             origin: object = "process", sleep_idle: bool = False,
             extra_model_ids: list[str] | tuple[str, ...] | None = None) -> ServerInfo | None:
         now = time.time()
@@ -1368,8 +1450,8 @@ class ServerProber:
                 return info
         return None
 
-    def locked_port(self, ports: list[int], key: str | None = None, *, kind: str | None = None,
-                    origin: object = "process") -> int | None:
+    def locked_port(self, ports: list[int | str], key: str | None = None, *, kind: str | None = None,
+                    origin: object = "process") -> int | str | None:
         """First of these ports whose last probe was refused for a missing or wrong API key."""
         return next((p for p in ports if self._identity(p, key, kind, origin) in self._locked), None)
 
@@ -1407,6 +1489,435 @@ class ServerProber:
 
 
 # ---------------------------------------------------------------- the breakdown
+
+
+MAX_TENSOR_OVERRIDES = 32
+MAX_OFFLOAD_PARAMS = 32
+
+
+@dataclass
+class TensorOverride:
+    pattern: str
+    buffer_type: str
+    tier: str
+
+
+@dataclass
+class OffloadSettings:
+    """Launch-flag offload configuration (runtime-configured; not measured residency or allocation)."""
+    runtime: str  # "llama.cpp" | "vllm"
+    source: str = "process"  # "process" | "parent"
+    # llama.cpp launch flags
+    n_gpu_layers: int | None = None
+    kv_offload: bool | None = None
+    cpu_moe: bool | None = None
+    n_cpu_moe: int | None = None
+    n_cpu_ffn: int | None = None
+    moe_cache_mib: int | None = None
+    moe_cache_fit: bool | None = None
+    tensor_overrides: list[TensorOverride] = field(default_factory=list)
+    tensor_overrides_truncated: bool = False
+    # vLLM launch flags
+    offload_backend: str | None = None
+    cpu_offload_gb: float | None = None
+    cpu_offload_params: list[str] = field(default_factory=list)
+    offload_group_size: int | None = None
+    offload_num_in_group: int | None = None
+    offload_prefetch_step: int | None = None
+    offload_params: list[str] = field(default_factory=list)
+    kv_offloading_size_gib: float | None = None
+    kv_offloading_backend: str | None = None
+    swap_space_gib: float | None = None
+    config_file_present: bool = False
+
+
+def _parse_nonneg_int(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _parse_nonneg_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
+def _fmt_number(value: float) -> str:
+    return f"{value:g}"
+
+
+def parse_llama_offload(cmd: list[str], *, total_layers: int | None = None) -> OffloadSettings | None:
+    """Parse llama.cpp weight, MoE expert, KV cache, and tensor-override offload flags from a command line.
+
+    Returns None when no offload-relevant flag is present (a normal all-GPU launch stays quiet).
+    Flags are runtime-configured intent, never measured residency.
+    """
+    n_gpu_layers: int | None = None
+    kv_offload: bool | None = None
+    cpu_moe: bool | None = None
+    n_cpu_moe: int | None = None
+    n_cpu_ffn: int | None = None
+    moe_cache_mib: int | None = None
+    moe_cache_fit: bool | None = None
+    overrides: list[TensorOverride] = []
+    truncated = False
+
+    i = 0
+    while i < len(cmd):
+        arg = cmd[i]
+        key, val, inline = arg, None, False
+        if arg.startswith("--") and "=" in arg:
+            key, val = arg.split("=", 1)
+            inline = True
+        if is_secret_flag(key):
+            i += 1 if inline else 2
+            continue
+        if key in ("-cmoe", "--cpu-moe"):
+            cpu_moe = True
+            i += 1
+        elif key == "--moe-cache-fit":
+            moe_cache_fit = True
+            i += 1
+        elif key in ("-nkvo", "--no-kv-offload"):
+            kv_offload = False
+            i += 1
+        elif key in ("-kvo", "--kv-offload"):
+            kv_offload = True
+            i += 1
+        elif key in ("-ngl", "--n-gpu-layers", "--gpu-layers"):
+            if not inline and i + 1 < len(cmd) and (cmd[i + 1] == "-1" or not cmd[i + 1].startswith("-")):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            if val in ("all", "auto", "-1"):
+                n_gpu_layers = -1
+            else:
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None:
+                    n_gpu_layers = parsed
+        elif key in ("-ncmoe", "--n-cpu-moe"):
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            parsed = _parse_nonneg_int(val)
+            if parsed is not None:
+                n_cpu_moe = parsed
+        elif key in ("-ncffn", "--n-cpu-ffn"):
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            parsed = _parse_nonneg_int(val)
+            if parsed is not None:
+                n_cpu_ffn = parsed
+        elif key == "--moe-cache-mib":
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            parsed = _parse_nonneg_int(val)
+            if parsed is not None:
+                moe_cache_mib = parsed
+        elif key in ("-ot", "--override-tensor"):
+            if not inline and i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                val = cmd[i + 1]
+                i += 2
+            else:
+                i += 1
+            if val:
+                for entry in val.split(","):
+                    pattern, sep, buft = entry.partition("=")
+                    pattern, buft = pattern.strip(), buft.strip()
+                    if not sep or not pattern or not buft:
+                        continue
+                    if len(overrides) < MAX_TENSOR_OVERRIDES:
+                        overrides.append(TensorOverride(pattern, buft, buffer_tier(buft)))
+                    else:
+                        truncated = True
+        else:
+            i += 1
+
+    partial_ngl = (
+        n_gpu_layers == 0
+        or (n_gpu_layers is not None and n_gpu_layers > 0 and total_layers is not None and n_gpu_layers < total_layers)
+    )
+    has_offload = any((
+        cpu_moe is not None,
+        n_cpu_moe is not None,
+        n_cpu_ffn is not None,
+        moe_cache_mib is not None,
+        moe_cache_fit is not None,
+        kv_offload is not None,
+        bool(overrides),
+        partial_ngl,
+    ))
+    if not has_offload:
+        return None
+    return OffloadSettings(
+        runtime="llama.cpp",
+        source="process",
+        n_gpu_layers=n_gpu_layers,
+        kv_offload=kv_offload,
+        cpu_moe=cpu_moe,
+        n_cpu_moe=n_cpu_moe,
+        n_cpu_ffn=n_cpu_ffn,
+        moe_cache_mib=moe_cache_mib,
+        moe_cache_fit=moe_cache_fit,
+        tensor_overrides=overrides,
+        tensor_overrides_truncated=truncated,
+    )
+
+
+def parse_vllm_offload(cmd: list[str], *, source: str = "process") -> OffloadSettings | None:
+    """Parse vLLM weight and KV-cache offload launch flags from a command line.
+
+    Follows vLLM's FlexibleArgumentParser underscore-to-dash mapping and nargs='+' param lists
+    (vllm/engine/arg_utils.py, vllm/config/offload.py, vllm/config/cache.py). Never opens --config.
+    Returns None when no offload-relevant flag is present.
+    """
+    offload_backend: str | None = None
+    cpu_offload_gb: float | None = None
+    cpu_offload_params: list[str] = []
+    offload_group_size: int | None = None
+    offload_num_in_group: int | None = None
+    offload_prefetch_step: int | None = None
+    offload_params: list[str] = []
+    kv_offloading_size_gib: float | None = None
+    kv_offloading_backend: str | None = None
+    swap_space_gib: float | None = None
+    config_file_present = False
+
+    i = 0
+    while i < len(cmd):
+        arg = cmd[i]
+        flag, sep, val = arg.partition("=")
+        inline = bool(sep)
+        norm = flag.replace("_", "-") if flag.startswith("--") else flag
+        if is_secret_flag(flag):
+            i += 1 if inline else 2
+            continue
+        if norm == "--config":
+            config_file_present = True
+            i += 1 if inline else 2
+            continue
+        if norm in ("--cpu-offload-params", "--offload-params"):
+            items: list[str] = []
+            if inline:
+                if val.strip():
+                    items.append(val.strip())
+                i += 1
+            else:
+                i += 1
+                while i < len(cmd) and not cmd[i].startswith("-"):
+                    token = cmd[i].strip()
+                    if token and len(items) < MAX_OFFLOAD_PARAMS:
+                        items.append(token)
+                    i += 1
+            if items:
+                if norm == "--cpu-offload-params":
+                    cpu_offload_params = items[:MAX_OFFLOAD_PARAMS]
+                else:
+                    offload_params = items[:MAX_OFFLOAD_PARAMS]
+            continue
+        if norm in ("--offload-backend", "--cpu-offload-gb", "--offload-group-size",
+                    "--offload-num-in-group", "--offload-prefetch-step",
+                    "--kv-offloading-size", "--kv-offloading-backend", "--swap-space"):
+            if not inline:
+                if i + 1 < len(cmd) and not cmd[i + 1].startswith("-"):
+                    val = cmd[i + 1]
+                    i += 2
+                else:
+                    val = None
+                    i += 1
+            else:
+                i += 1
+            if norm == "--offload-backend":
+                if val and val.strip():
+                    offload_backend = val.strip().lower()
+            elif norm == "--cpu-offload-gb":
+                parsed = _parse_nonneg_float(val)
+                if parsed is not None:
+                    cpu_offload_gb = parsed
+            elif norm == "--offload-group-size":
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None:
+                    offload_group_size = parsed
+            elif norm == "--offload-num-in-group":
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None and parsed >= 1:
+                    offload_num_in_group = parsed
+            elif norm == "--offload-prefetch-step":
+                parsed = _parse_nonneg_int(val)
+                if parsed is not None:
+                    offload_prefetch_step = parsed
+            elif norm == "--kv-offloading-size":
+                parsed = _parse_nonneg_float(val)
+                if parsed is not None:
+                    kv_offloading_size_gib = parsed
+            elif norm == "--kv-offloading-backend":
+                if val and val.strip():
+                    kv_offloading_backend = val.strip().lower()
+            elif norm == "--swap-space":
+                parsed = _parse_nonneg_float(val)
+                if parsed is not None:
+                    swap_space_gib = parsed
+            continue
+        i += 1
+
+    has_offload = any((
+        offload_backend is not None,
+        cpu_offload_gb is not None,
+        bool(cpu_offload_params),
+        offload_group_size is not None,
+        offload_num_in_group is not None,
+        offload_prefetch_step is not None,
+        bool(offload_params),
+        kv_offloading_size_gib is not None,
+        kv_offloading_backend is not None,
+        swap_space_gib is not None,
+    ))
+    if not has_offload:
+        return None
+    return OffloadSettings(
+        runtime="vllm",
+        source=source,
+        offload_backend=offload_backend,
+        cpu_offload_gb=cpu_offload_gb,
+        cpu_offload_params=cpu_offload_params,
+        offload_group_size=offload_group_size,
+        offload_num_in_group=offload_num_in_group,
+        offload_prefetch_step=offload_prefetch_step,
+        offload_params=offload_params,
+        kv_offloading_size_gib=kv_offloading_size_gib,
+        kv_offloading_backend=kv_offloading_backend,
+        swap_space_gib=swap_space_gib,
+        config_file_present=config_file_present,
+    )
+
+
+def offload_dict(offload: OffloadSettings | None) -> dict | None:
+    """Serialize OffloadSettings to JSON with runtime-specific keys and explicit provenance."""
+    if offload is None:
+        return None
+    base: dict = {
+        "runtime": offload.runtime,
+        "source": offload.source,
+        "provenance": "runtime-configured",
+    }
+    if offload.runtime == "llama.cpp":
+        base.update({
+            "n_gpu_layers": offload.n_gpu_layers,
+            "kv_offload": offload.kv_offload,
+            "cpu_moe": offload.cpu_moe,
+            "n_cpu_moe": offload.n_cpu_moe,
+            "n_cpu_ffn": offload.n_cpu_ffn,
+            "moe_cache_mib": offload.moe_cache_mib,
+            "moe_cache_fit": offload.moe_cache_fit,
+            "tensor_overrides": [
+                {"pattern": o.pattern, "buffer_type": o.buffer_type, "tier": o.tier}
+                for o in offload.tensor_overrides
+            ],
+            "tensor_overrides_truncated": offload.tensor_overrides_truncated,
+        })
+        return base
+    base.update({
+        "offload_backend": offload.offload_backend,
+        "cpu_offload_gb": offload.cpu_offload_gb,
+        "cpu_offload_params": list(offload.cpu_offload_params),
+        "offload_group_size": offload.offload_group_size,
+        "offload_num_in_group": offload.offload_num_in_group,
+        "offload_prefetch_step": offload.offload_prefetch_step,
+        "offload_params": list(offload.offload_params),
+        "kv_offloading_size_gib": offload.kv_offloading_size_gib,
+        "kv_offloading_backend": offload.kv_offloading_backend,
+        "swap_space_gib": offload.swap_space_gib,
+        "config_file_present": offload.config_file_present,
+    })
+    return base
+
+
+def offload_text(offload: OffloadSettings | None) -> str | None:
+    """One runtime-configured offload summary line, or None when no offload settings are configured."""
+    if offload is None:
+        return None
+    parts: list[str] = []
+    if offload.runtime == "llama.cpp":
+        if offload.n_gpu_layers is not None:
+            parts.append("all GPU layers" if offload.n_gpu_layers < 0 else f"{offload.n_gpu_layers} GPU layers")
+        if offload.cpu_moe:
+            parts.append("MoE experts on CPU (all)")
+        if offload.n_cpu_moe is not None:
+            parts.append(f"first {offload.n_cpu_moe} layers MoE experts on CPU")
+        if offload.n_cpu_ffn is not None:
+            parts.append(f"first {offload.n_cpu_ffn} layers dense FFN on CPU")
+        if offload.moe_cache_mib is not None:
+            parts.append(f"MoE GPU cache {offload.moe_cache_mib} MiB")
+        if offload.moe_cache_fit:
+            parts.append("MoE cache auto-fit")
+        if offload.kv_offload is False:
+            parts.append("KV cache on CPU (--no-kv-offload)")
+        elif offload.kv_offload is True:
+            parts.append("KV offload enabled")
+        if offload.tensor_overrides:
+            shown = ", ".join(f"{o.pattern}={o.buffer_type} [{o.tier}]" for o in offload.tensor_overrides[:4])
+            more = len(offload.tensor_overrides) - 4
+            if more > 0 or offload.tensor_overrides_truncated:
+                shown += f" (+{more} more)" if more > 0 and not offload.tensor_overrides_truncated else " (+more)"
+            parts.append(f"overrides {shown}")
+    else:
+        if offload.offload_backend:
+            parts.append(f"backend {offload.offload_backend}")
+        if offload.cpu_offload_gb is not None:
+            detail = f" (params: {', '.join(offload.cpu_offload_params)})" if offload.cpu_offload_params else ""
+            parts.append(f"CPU weight offload {_fmt_number(offload.cpu_offload_gb)} GiB/GPU{detail}")
+        elif offload.cpu_offload_params:
+            parts.append(f"UVA offload params {', '.join(offload.cpu_offload_params)}")
+        if offload.offload_group_size is not None:
+            details = []
+            if offload.offload_num_in_group is not None:
+                details.append(f"{offload.offload_num_in_group}/group")
+            if offload.offload_prefetch_step is not None:
+                details.append(f"prefetch {offload.offload_prefetch_step}")
+            if offload.offload_params:
+                details.append(f"params: {', '.join(offload.offload_params)}")
+            suffix = f" ({', '.join(details)})" if details else ""
+            parts.append(f"prefetch group {offload.offload_group_size} layers{suffix}")
+        elif offload.offload_num_in_group is not None or offload.offload_prefetch_step is not None or offload.offload_params:
+            details = []
+            if offload.offload_num_in_group is not None:
+                details.append(f"{offload.offload_num_in_group}/group")
+            if offload.offload_prefetch_step is not None:
+                details.append(f"prefetch {offload.offload_prefetch_step}")
+            if offload.offload_params:
+                details.append(f"params: {', '.join(offload.offload_params)}")
+            parts.append(f"prefetch offload ({', '.join(details)})")
+        if offload.kv_offloading_size_gib is not None:
+            backend = f" ({offload.kv_offloading_backend})" if offload.kv_offloading_backend else ""
+            parts.append(f"KV offload {_fmt_number(offload.kv_offloading_size_gib)} GiB total{backend}")
+        elif offload.kv_offloading_backend:
+            parts.append(f"KV offload backend {offload.kv_offloading_backend}")
+        if offload.swap_space_gib is not None:
+            parts.append(f"KV swap space {_fmt_number(offload.swap_space_gib)} GiB/GPU")
+        if offload.config_file_present:
+            parts.append("--config file not read")
+    if not parts:
+        return None
+    where = "parent process launch flags" if offload.source == "parent" else "launch flags"
+    return f"Offload settings (runtime-configured, {where}; not measured residency): {', '.join(parts)}"
 
 
 @dataclass
@@ -1464,8 +1975,11 @@ class VllmMemoryBreakdown:
 class LlmView:
     models: list[GgufInfo] = field(default_factory=list)
     files: list[MappedModel] = field(default_factory=list)  # evidence for models[i] (same order)
+    # the files whose evidence files[i] combines: one, or the parts of a split model the process was seen using
+    source_files: list[list[str]] = field(default_factory=list)
     other_files: list[MappedModel] = field(default_factory=list)
     flags: dict = field(default_factory=dict)
+    offload: OffloadSettings | None = None
     server: ServerInfo | None = None
     host: ServerInfo | None = None  # managing front-end (Ollama / LM Studio) when the runner has its own server
     server_source: str | None = None  # process | parent | config; an API report, not proof of worker residency
@@ -1477,6 +1991,8 @@ class LlmView:
     kv_type: str = "f16"
     n_ctx: int | None = None
     vllm_breakdown: VllmMemoryBreakdown | None = None
+    spread: bool = False  # process holds measured VRAM on other discrete GPUs; segments show this GPU's share
+    placement_unknown: bool = False  # single-device launch, but no match to a GPU counter
 
     def label(self, i: int) -> str:
         """Best human name for models[i]: model-store name, else GGUF basename/name."""
@@ -1484,7 +2000,8 @@ class LlmView:
         g = self.models[i]
         if f and f.kind_hint:
             return f.store_name or os.path.basename(f.path)
-        return (f.store_name if f and f.store_name else None) or g.metadata.get("general.basename") or g.name
+        base = g.metadata.get("general.basename")
+        return (f.store_name if f and f.store_name else None) or (base if isinstance(base, str) and base else None) or g.name
 
     def kind_label(self, i: int) -> str:
         f = self.files[i] if i < len(self.files) else None
@@ -1493,14 +2010,36 @@ class LlmView:
             return f.kind_label
         return g.kind + (f" ({g.decision_type})" if g.decision_type else "")
 
+    def observed_files(self, i: int) -> list[str]:
+        """The files models[i]'s evidence was seen on. A split model is named by its first part, which the
+        process need not have been seen using."""
+        if i < len(self.source_files):
+            return self.source_files[i]
+        return [self.files[i].path] if i < len(self.files) else [self.models[i].path]
+
+    def file_label(self, i: int) -> str:
+        paths = self.observed_files(i)
+        more = len(paths) - 1
+        return os.path.basename(paths[0]) + (f" +{more} part{'s' if more > 1 else ''}" if more else "")
+
 
 def gb(n: float) -> str:
-    if abs(n) >= 1 << 30:
+    if abs(n) >= 1023.5 * MiB:  # .0f rounds the tie to 1024 MB
         return f"{n / (1 << 30):.2f} GB"
     return f"{n / MiB:.0f} MB"
 
 
-LOG_HISTORY_LABEL = "Load-log history (runtime-reported; not current residency or allocation)"
+# A GPU with less free VRAM than this share of its total is under high VRAM utilization, where shared
+# memory is highlighted as a warning (the counter alone cannot distinguish fallback from pinned buffers).
+VRAM_PRESSURE_FREE_FRACTION = 0.10
+
+
+def under_vram_pressure(free: float | None, total: float | None) -> bool:
+    """Whether free VRAM is below the warning threshold (or unknown) for highlighting shared GPU memory."""
+    return free is None or not total or free < total * VRAM_PRESSURE_FREE_FRACTION
+
+
+LOG_HISTORY_LABEL ="Load-log history (runtime-reported; not current residency or allocation)"
 
 
 def log_buffer_text(record: LoggedBuffer, process_start: float) -> str:
@@ -1517,10 +2056,11 @@ def log_buffer_text(record: LoggedBuffer, process_start: float) -> str:
         elif record.timestamp_epoch < process_start - 5:
             when += " (predates this process)"
     size = f"{record.bytes / MiB:.2f}".rstrip("0").rstrip(".") + " MiB" if record.bytes >= MiB else f"{record.bytes} B"
-    return f"{record.device} {record.kind}: {size} at {when}"
+    return f"[{record.tier}] {record.device} {record.kind}: {size} at {when}"
 
 
-_SIDE_KINDS = ("vision projector", "LoRA adapter")
+# Files loaded beside a model; the PLE table is an input embedding that llama.cpp keeps on the CPU.
+SIDE_KINDS = ("vision projector", "LoRA adapter", "per-layer embeddings")
 
 
 def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: ServerInfo | None,
@@ -1531,6 +2071,8 @@ def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: Server
     # A sleeping server still reports its model_path, but has unloaded the model: that is not residency evidence.
     path = target_path(pid, server.model_path) if server and server.kind == "llama-server" and server.model_path \
         and not server.sleeping else None
+    if path and server.url.startswith("unix:") and file_key(f"/proc/{pid}/root{path}") != file_key(path):
+        path = None  # the server is in a container, where this path is another file than here
     if path:
         key = file_key(path)
         hit = next((f for f in files if file_key(f.path) == key), None)
@@ -1542,17 +2084,13 @@ def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: Server
         for f in files:
             if not f.has_model_evidence:
                 continue
-            names = set((f.store_name or "").split(", "))
+            if not f.store_name:
+                continue
+            names = set(f.store_name.split(", "))
             for om in front.models:
-                if om["name"] in names:
+                if om["name"] and om["name"] in names:
                     f.add_source("api")
                     matched.append(om)
-    lms = host if host and host.kind == "lmstudio" else (server if server and server.kind == "lmstudio" else None)
-    primary = [f for f in files if f.has_model_evidence and f.kind not in _SIDE_KINDS]
-    if lms and lms.models_complete and len(lms.models) == 1 and len(primary) == 1:
-        # LM Studio keys don't map to paths; only pair a complete one-to-one listing.
-        primary[0].add_source("api")
-        matched.append(lms.models[0])
     return matched
 
 
@@ -1750,9 +2288,24 @@ def _build_vllm_breakdown(
     )
 
 
+def _match_lmstudio(v: LlmView, server: ServerInfo | None, host: ServerInfo | None) -> list[dict]:
+    """LM Studio keys don't map to paths; only pair a complete one-to-one listing. A split model is one model."""
+    lms = host if host and host.kind == "lmstudio" else (server if server and server.kind == "lmstudio" else None)
+    if not lms or not lms.models_complete or len(lms.models) != 1:
+        return []
+    primary = [f for g, f in zip(v.models, v.files) if g.kind not in SIDE_KINDS]
+    primary += [f for f in v.other_files if f.has_model_evidence and f.kind not in SIDE_KINDS]
+    if len(primary) != 1:
+        return []
+    primary[0].add_source("api")
+    return [lms.models[0]]
+
+
 def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | None,
                log_path: str | None = None, host: ServerInfo | None = None, attributed: bool = True,
-               server_source: str | None = None, *,
+               server_source: str | None = None, other_gpu_vram: float = 0, other_gpus: int = 0,
+               unread_gpus: int = 0, unknown_gpus: int = 0, vram_free: float | None = None,
+               vram_total: float | None = None, parent_cmdline: list[str] | None = None, *,
                vllm_init_profile: VllmInitProfile | None = None,
                vllm_endpoint_url: str | None = None,
                vllm_endpoint_name: str | None = None,
@@ -1762,7 +2315,18 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                vram_measured: bool | None = None,
                sample_time: float | None = None,
                vllm_notes: list[str] | None = None) -> LlmView:
-    v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
+    """The breakdown of `vram`, this process's memory on one GPU. `other_gpu_vram` is what the same process
+    holds (measured) on `other_gpus` other GPUs: a model split across GPUs is compared with all of it.
+    `unread_gpus` other GPUs were not read, and on `unknown_gpus` others the process is listed with VRAM
+    that is not measured, so what the process holds there is unknown.
+    `vram_free` and `vram_total` describe the GPU; unknown free VRAM keeps shared memory flagged."""
+    role = d.vllm_role
+    # Workers can inherit the launcher's arguments. They aren't worker-local llama.cpp settings.
+    if role.is_worker:
+        flags, log_path = {}, None
+    else:
+        flags = parse_flags(d.cmdline)
+    v = LlmView(flags=flags, server=server, host=host,
                 server_source=(server_source or "process") if server else None)
     if server and server.kind == "llama-server" and (note := sleep_note(server)):
         v.notes.append(note)
@@ -1790,22 +2354,59 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.notes.append("Foundry Local API reports loaded model IDs from this process's own listener, "
                        "not per-model GPU placement, weights or KV-cache bytes. "
                        "The loaded list can include CPU and NPU models.")
-    elif d.vllm_role and not server:
+    elif role is VllmRole.PIPELINE_WORKER and not server:
+        v.notes.append(VLLM_PIPELINE_NOTE)
+    elif role is not VllmRole.NONE and not server:
         v.notes.append("vLLM process signature only; no unambiguous local API association was established.")
     elif d.foundry_local and not server:
         v.notes.append("Foundry Local daemon signature only; no unambiguous loaded-model API report is available.")
     files = [dataclasses.replace(m, sources=list(m.sources)) for m in d.models]  # cached details stay untouched
     matched = _merge_api(files, server, host, d.pid)
+    split_models: dict[object, int] = {}  # first part's file key -> index in v.models
     for m in files:
         if not m.has_model_evidence:
             v.other_files.append(m)
             continue
         g = read_gguf(m.path) if m.gguf else None
+        if g is not None and g.error:
+            v.notes.append(f"{os.path.basename(m.path)}: the GGUF header could not be read ({g.error}); "
+                           "it adds no weights or KV-cache estimate.")
+        first = split_key(g) if g is not None else None
+        if first is not None:
+            key = file_key(first)
+            if key in split_models:  # another part of a model already listed: its evidence counts for the model
+                i = split_models[key]
+                for source in m.sources:
+                    v.files[i].add_source(source)
+                v.source_files[i].append(m.path)
+                continue
+            split_models[key] = len(v.models)
+            g = merge_split(g)  # one entry for the whole model, whichever of its part files this is
         if g is not None and not g.error:
             v.models.append(g)
             v.files.append(m)
+            v.source_files.append([m.path])
         else:
             v.other_files.append(m)
+    matched += _match_lmstudio(v, server, host)
+    for i, g in enumerate(v.models):
+        if g.split_parts:  # the parts the process was seen using, in part order (the numbers are zero-padded)
+            v.source_files[i].sort(key=os.path.basename)
+        if g.split_part and not g.split_complete:
+            details = []
+            if g.split_unreadable:
+                bad = [os.path.basename(p) for p in g.split_unreadable]
+                details.append(f"{', '.join(bad)} could not be read")
+            if g.split_mismatched:
+                names = [os.path.basename(p) for p in g.split_mismatched]
+                details.append(f"{', '.join(names)} {'is' if len(names) == 1 else 'are'} left out because "
+                               f"{'its' if len(names) == 1 else 'their'} split.no or split.count does not match")
+            if g.split_first_missing:
+                details.append("part 1 was not read, so model metadata (architecture, layer count, quant, "
+                               "context length, and KV-cache estimate) is unavailable")
+            extra = "; " + "; ".join(details) if details else ""
+            v.notes.append(f"Split GGUF: {max(len(g.split_parts), 1)} of {g.split_count} part files found next to "
+                           f"{os.path.basename(g.path)}{extra}; model size and weights cover only the parts found.")
 
     if not log_path and v.flags.get("log_file"):
         log_path = target_path(d.pid, v.flags["log_file"])  # --log-file is relative to the server's cwd
@@ -1839,19 +2440,36 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         )
 
     main = next((g for g in v.models if g.kind == "LLM" and g.n_layers), None)  # only causal LLMs grow a KV cache
+    if role is VllmRole.SERVER or (role is VllmRole.NONE and server and server.kind == "vllm"):
+        v.offload = parse_vllm_offload(d.cmdline, source="process")
+    elif role is VllmRole.WORKER and parent_cmdline:
+        v.offload = parse_vllm_offload(parent_cmdline, source="parent")
+    elif role is VllmRole.NONE:
+        v.offload = parse_llama_offload(d.cmdline, total_layers=main.n_layers if main and main.n_layers else None)
+    if v.offload and v.offload.runtime == "vllm":
+        if v.offload.source == "parent":
+            v.notes.append("vLLM offload settings come from the verified parent server's launch flags, "
+                           "not per-worker or measured memory placement.")
+        if v.offload.config_file_present:
+            v.notes.append("vLLM launch includes --config; additional offload settings inside that file are not read.")
+    elif v.offload and v.offload.runtime == "llama.cpp":
+        if (v.offload.cpu_moe or v.offload.n_cpu_moe or v.offload.n_cpu_ffn
+                or any(o.tier == "host" for o in v.offload.tensor_overrides)):
+            v.notes.append("Launch flags place some weights or MoE experts on host memory (runtime-configured); "
+                           "GGUF GPU weight estimates may overstate VRAM used.")
     ctk = str(v.flags.get("ctk", "f16")).lower()
     ctv = str(v.flags.get("ctv", "f16")).lower()
     v.kv_type = ctk if ctk == ctv else f"K {ctk}/V {ctv}"
     if main:
-        elems = main.kv_bytes_per_token(1.0)  # K+V elements per token (K and V are usually equal width)
-        if elems:
-            v.kv_per_token = int(elems * (KV_TYPE_BYTES.get(ctk, 2) + KV_TYPE_BYTES.get(ctv, 2)) / 2)
+        kv_bytes = main.kv_bytes_per_token(KV_TYPE_BYTES.get(ctk, 2), KV_TYPE_BYTES.get(ctv, 2))
+        if kv_bytes:
+            v.kv_per_token = kv_bytes
     v.n_ctx = v.flags.get("ctx") or (server.n_ctx if server and server.kind == "llama-server" else None)
     if main:
         for om in matched or (server.models if server and server.kind == "ollama" else []):
             if om.get("ctx"):
                 v.n_ctx = v.n_ctx or om["ctx"]
-    primaries = [g for g in v.models if g.kind not in _SIDE_KINDS]
+    primaries = [g for g in v.models if g.kind not in SIDE_KINDS]
     no_kv = bool(primaries) and all(not g.causal for g in primaries)
 
     total = int(vram) if (attributed and (not is_vllm or effective_vram_measured)) else None
@@ -1874,26 +2492,71 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     ngl = v.flags.get("ngl") if len(v.models) == 1 else None
     weights = sum(g.gpu_weight_bytes(ngl) for g in v.models if g.kind != "LoRA adapter")
     weights += sum(g.tensor_bytes for g in v.models if g.kind == "LoRA adapter")
-    if total is not None and weights > total * 1.03 and total > 0:
-        v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(total)} of VRAM: "
+    held = total + int(other_gpu_vram) if total is not None and other_gpus else total
+    measured_peers = other_gpus > 0 and int(other_gpu_vram) > 0
+    device = v.flags.get("device")
+    one_device = (v.flags.get("split_mode") == "none"
+                  or bool(device and device != "none" and not device.startswith("-") and "," not in device))
+    v.placement_unknown = (bool(v.models) and d.name.lower() in ("llama-server", "llama-server.exe")
+                           and one_device and bool(measured_peers or unread_gpus or unknown_gpus))
+    v.spread = total is not None and measured_peers and not v.placement_unknown
+    if v.spread or (v.placement_unknown and measured_peers):
+        peers = f"This process also holds {gb(other_gpu_vram)} of VRAM on {other_gpus} other GPU"
+        peers += "s" if other_gpus > 1 else ""
+        if v.spread:
+            peers += ("; model weights are compared with its VRAM on all of them. How weights and KV cache "
+                      "divide between the GPUs is not measured: the segments estimate this GPU's share in "
+                      "proportion to the process's VRAM on each GPU")
+        v.notes.append(peers + ".")
+    if v.placement_unknown:
+        v.notes.append("This llama-server launch selects one device for its main model, but that device cannot "
+                       "be matched to the OS GPU rows; per-GPU weights and KV estimates are omitted.")
+    short = not v.placement_unknown and held is not None and weights > held * 1.03 and held > 0
+    if short:
+        where = f" on {other_gpus + 1} GPUs" if held != total else ""
+        v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(held)} of VRAM{where}: "
                        "partial offload, paging, or placement on another GPU may explain the gap.")
-        weights = total
+    left_out = ""
+    if not v.placement_unknown:
+        left_out = (", and the weights check and this GPU's share leave it out" if v.spread
+                    else ", and the weights check leaves it out")
+    if unread_gpus and (short or v.spread or v.placement_unknown):
+        v.notes.append(f"This process's VRAM on {unread_gpus} other GPU{'s' if unread_gpus > 1 else ''} is not "
+                       f"read while this GPU is shown, so it is unknown, not zero{left_out}.")
+    if unknown_gpus and (short or v.spread or v.placement_unknown):
+        v.notes.append(f"This process's VRAM on {unknown_gpus} other GPU{'s' if unknown_gpus > 1 else ''} is not "
+                       f"measured (the driver hides it, or its owner is not proven), so it is unknown, not zero{left_out}.")
+    kv_on_cpu = bool(v.offload and v.offload.runtime == "llama.cpp" and v.offload.kv_offload is False)
+    kv = 0 if kv_on_cpu else (v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx and v.n_ctx > 0) else 0)
+    if kv_on_cpu:
+        v.notes.append("KV cache offload disabled (--no-kv-offload): KV cache is configured for host/CPU memory, "
+                       "so it is left out of this GPU's VRAM estimate.")
+    share = ", this GPU's share" if v.spread else ""
+    if v.placement_unknown:
+        weights = kv = 0
+    elif v.spread and held:  # layers, and the KV cache of each layer, are divided between the GPUs
+        weights, kv = weights * total // held, kv * total // held
+    if total is not None and weights > total:
+        weights = total  # the segments describe this GPU's VRAM only
     if weights:
         label = "weights" if len(v.models) == 1 else f"weights ({len(v.models)} files)"
-        v.segments.append(Segment(label, weights, "weights"))
-    kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
+        v.segments.append(Segment(label + (f"{share} (est.)" if v.spread else ""), weights, "weights"))
     rest = total - weights if total is not None else None
     if vllm_segmented:
         pass
     elif rest is None:
         if kv:
             v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.", kv, "kv"))
-        v.notes.append("This process's VRAM total is unknown (WSL charges it to the VM on the Windows host, "
-                       "container ownership is inferred, or the driver hides per-process memory); "
-                       "segments are estimates from the model file and launch flags.")
+        note = ("This process's VRAM total is unknown (WSL charges it to the VM on the Windows host, "
+                "container ownership is inferred, or the driver hides per-process memory)")
+        v.notes.append(note + ("." if v.placement_unknown else
+                               "; segments are estimates from the model file and launch flags."))
+    elif v.placement_unknown and rest > 0:
+        v.segments.append(Segment("VRAM breakdown unknown", rest, "unknown"))
     elif kv and kv <= rest:
         swa = main.sliding_window if main else None
-        v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.{' max' if swa else ''}", kv, "kv"))
+        v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.{' max' if swa else ''}{share}",
+                                  kv, "kv"))
         if swa:
             v.notes.append(f"Sliding-window attention ({swa} tokens): most layers keep a short KV window, "
                            "so the real KV cache is smaller than this estimate.")
@@ -1902,6 +2565,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
             v.segments.append(Segment("compute buffers + runtime", rest, "runtime"))
     elif rest > 0 and no_kv:
         v.segments.append(Segment("compute buffers + runtime", rest, "runtime"))
+    elif rest > 0 and kv_on_cpu:
+        v.segments.append(Segment("compute + runtime (KV offload off)", rest, "unknown"))
     elif rest > 0:
         v.segments.append(Segment("KV cache + compute + runtime", rest, "unknown"))
 
@@ -1913,9 +2578,24 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     if main and v.kv_per_token:
         v.notes.append(f"KV cost {v.kv_per_token / 1024:.0f} KB/token ({v.kv_type}): "
                        f"4k ctx = {gb(v.kv_per_token * 4096)}, 32k ctx = {gb(v.kv_per_token * 32768)}.")
-    if shared > 256 * MiB:
+        recurrent = main.recurrent_layers
+        if recurrent and any(recurrent):
+            attn = recurrent.count(False)
+            v.notes.append(f"Hybrid model: the KV estimate counts the {attn} attention layer{'s' if attn != 1 else ''}"
+                           f" only; the other {sum(recurrent)} are recurrent and keep a fixed-size state per "
+                           "sequence, not a per-token KV cache.")
+    if shared > 256 * MiB and not under_vram_pressure(vram_free, vram_total):
+        v.notes.append(f"{gb(shared)} is in shared GPU memory (system RAM) while {gb(vram_free)} of VRAM is free on "
+                       "this GPU. This may be pinned or host-visible buffers, or VRAM fallback (for example an "
+                       "allocation that did not fit in free VRAM); counters cannot tell them apart.")
+    elif shared > 256 * MiB and vram_free is not None:
+        v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe) with {gb(vram_free)} of "
+                       "VRAM free on this GPU. Counters cannot tell pinned or host-visible buffers apart from "
+                       "VRAM fallback; under VRAM pressure, fallback can slow inference.")
+    elif shared > 256 * MiB:
         v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe). "
-                       "May include pinned host buffers; under VRAM pressure, fallback can slow inference.")
+                       "Counters cannot tell pinned or host-visible buffers apart from VRAM fallback; "
+                       "under VRAM pressure, fallback can slow inference.")
     if total is not None and total < 64 * MiB and v.models:
         v.notes.append("Model is mapped but almost nothing is in VRAM: CPU inference, or another GPU.")
     for front in (s for s in (server, host) if s and s.kind == "ollama"):

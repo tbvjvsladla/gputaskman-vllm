@@ -19,21 +19,25 @@ import psutil
 from textual.widgets import Static
 
 from gputaskman.app import GpuTaskManager
-from gputaskman.collector import Collector
+from gputaskman.collector import Collector, Snapshot
 from gputaskman.config import AppConfig, VllmConfig, VllmEndpointConfig
 from gputaskman.llm import (ServerInfo, ServerProber, TokenSample, VllmInitProfile, VllmMemoryBreakdown,
                             build_view, parse_vllm_init_log, probe_server, probe_vllm_url,
                             vllm_cache_config, vllm_metrics, vllm_models, vllm_rate_text,
                             vllm_token_counters, vllm_token_rates)
 from gputaskman.pdh import AdapterGpu, ProcGpu
-from gputaskman.procinfo import ProcDetail, ProcInspector, classify, vllm_launch_info
+from gputaskman.procinfo import MappedModel, ProcDetail, ProcInspector, classify, vllm_launch_info
+from gputaskman.llm import (MAX_OFFLOAD_PARAMS, UNAUTHORIZED, offload_dict, offload_text, parse_vllm_offload)
 from gputaskman.report import to_dict, to_text
+from gputaskman.record import make_sample
+from gputaskman.vllm_endpoints import EndpointSampler, endpoint_mappings
 
 MiB = 1 << 20
 LAUNCH = ["vllm", "serve", "org/model"]
 # Title/layout fixtures follow vllm-project/vllm at 499a3d1e1e338e3e866c0719cfe1f429e2b0b762:
 # utils/system_utils.py:set_process_title, v1/executor/multiproc_executor.py:setup_proc_title_and_log_prefix,
 # entrypoints/cli/serve.py:cmd, and entrypoints/launchers/api_server/entry.py:run_server.
+# PP and PP/TP suffixes follow multiproc_executor.py at bbeefbde4d0914d96e92674cce4458e0bcce4b22.
 
 # Constructed (not captured from a live server) from vllm/v1/metrics/loggers.py PrometheusStatLogger:
 # gauges and counters labelled model_name/engine; prometheus_client adds _total and _created to counters.
@@ -122,6 +126,113 @@ def chain(details, parents):
     return nodes
 
 
+class VllmEndpointTests(unittest.TestCase):
+    def setUp(self):
+        namespace = patch("gputaskman.linux.in_child_pid_namespace", return_value=False)
+        self.namespace = namespace.start()
+        self.addCleanup(namespace.stop)
+        process = patch("gputaskman.vllm_endpoints.psutil.Process")
+        self.process = process.start()
+        self.addCleanup(process.stop)
+        self.process.return_value = Mock(create_time=Mock(return_value=12.0),
+                                         is_running=Mock(return_value=True), status=Mock(return_value="running"))
+
+    def test_rejects_non_loopback_and_duplicate_mappings(self):
+        self.assertEqual(endpoint_mappings(["1=http://127.0.0.1:8000", "2=http://127.0.0.1:8001/"]),
+                         {1: 8000, 2: 8001})
+        for values in (["0=http://127.0.0.1:8000"], ["1=http://localhost:8000"],
+                       ["1=http://127.0.0.1:65536"], ["1=http://127.0.0.1:8000/metrics"],
+                       ["1=http://127.0.0.1:8000@elsewhere"], ["1=https://127.0.0.1:8000"],
+                       ["1=http://127.0.0.1:8000", "1=http://127.0.0.1:8001"],
+                       ["1=http://127.0.0.1:8000", "2=http://127.0.0.1:08000"]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                endpoint_mappings(values)
+
+    def test_multiple_endpoints_keep_telemetry_separate_from_gpu_bytes(self):
+        with listener(metrics=METRICS) as (first, seen_first), listener(
+                metrics=METRICS.replace("3.0", "5.0")) as (second, seen_second):
+            sampler = EndpointSampler({10: first, 20: second})
+            s = Snapshot(1, None, [], None, "", "", 1000, 321, None)
+            baseline = to_dict(s)
+            recorded = make_sample(lambda: s, vllm_endpoints=sampler)()
+            readings = recorded.pop("vllm_endpoints")
+            self.assertEqual(recorded, baseline)
+            self.assertEqual([r["host_pid"] for r in readings], [10, 20])
+            self.assertEqual([r["server"]["requests_running"] for r in readings], [3, 5])
+            for r in readings:
+                self.assertEqual(r["association"], "user-supplied")
+                self.assertIsNone(r["unavailable_reason"])
+                self.assertEqual(r["server"]["requests_waiting"], 0)
+            self.assertEqual(to_dict(s)["vllm_endpoints"], readings)
+            self.assertIn("user-supplied association", to_text(s))
+            rendered = "\n".join(line.plain for line in GpuTaskManager().render_device(s).renderables)
+            self.assertIn("user-supplied association", rendered)
+            self.assertIn("runtime-reported", rendered)
+            sampler.sample()  # cached success makes no additional GETs
+        self.assertEqual(seen_first, [("/v1/models", None), ("/metrics", None)])
+        self.assertEqual(seen_second, seen_first)
+
+    def test_failed_models_prevents_metrics_and_failed_metrics_stays_unknown(self):
+        models = {"data": [{"id": "org/model"}]}
+        cases = [
+            ([None], "unreachable"),
+            ([UNAUTHORIZED], "/v1/models returned HTTP 401"),
+            ([{"data": []}], "usable model IDs"),
+            ([models, UNAUTHORIZED], "/metrics returned HTTP 401"),
+            ([models, None], "/metrics is unreachable"),
+            ([models, METRICS.replace("org/model", "other")], "single advertised model"),
+        ]
+        for responses, expected in cases:
+            with self.subTest(expected=expected), patch("gputaskman.llm._get", side_effect=responses) as get:
+                reading, = EndpointSampler({10: 8000}).sample()
+                self.assertIn(expected, reading.unavailable_reason)
+                if len(responses) == 1:
+                    get.assert_called_once_with("http://127.0.0.1:8000/v1/models")
+                    self.assertIsNone(reading.server)
+                else:
+                    self.assertEqual(get.call_count, 2)
+                    self.assertIsNone(reading.server.requests_running)
+                    self.assertIsNone(reading.server.kv_cache_usage)
+
+    def test_refuses_gone_and_reused_pid_even_with_cached_result(self):
+        sampler = EndpointSampler({10: 8000})
+        with patch("gputaskman.llm._get", side_effect=[{"data": [{"id": "org/model"}]}, METRICS]) as get:
+            self.assertIsNotNone(sampler.sample()[0].server)
+            self.process.side_effect = psutil.NoSuchProcess(10)
+            self.assertEqual(sampler.sample()[0].unavailable_reason, "process is gone")
+            self.process.side_effect = None
+            self.process.return_value.create_time.return_value = 13.0
+            self.assertIn("PID was reused", sampler.sample()[0].unavailable_reason)
+            self.assertEqual(get.call_count, 2)
+
+    def test_initially_gone_mapping_stays_invalid_but_access_denied_can_recover(self):
+        for condition in ("missing", "zombie", "denied"):
+            sampler = EndpointSampler({10: 8000})
+            with self.subTest(condition=condition), patch("gputaskman.llm._get", return_value=None) as get:
+                if condition == "zombie":
+                    self.process.return_value.status.return_value = psutil.STATUS_ZOMBIE
+                else:
+                    self.process.side_effect = psutil.NoSuchProcess(10) if condition == "missing" else psutil.AccessDenied(10)
+                self.assertIsNone(sampler.sample()[0].server)
+                get.assert_not_called()
+                self.process.side_effect = None
+                self.process.return_value.status.return_value = "running"
+                self.process.return_value.create_time.return_value += 1
+                reason = sampler.sample()[0].unavailable_reason
+                if condition == "denied":
+                    get.assert_called_once()
+                else:
+                    self.assertIn("PID was reused", reason)
+                    get.assert_not_called()
+
+    def test_refuses_to_resolve_host_pid_in_another_namespace(self):
+        with patch("gputaskman.vllm_endpoints.sys.platform", "linux"), patch("gputaskman.llm._get") as get:
+            self.namespace.return_value = True
+            self.assertIn("host PID namespace unavailable", EndpointSampler({10: 8000}).sample()[0].text())
+        self.process.assert_not_called()
+        get.assert_not_called()
+
+
 class VllmTests(unittest.TestCase):
     def test_vllm_topology_flags_are_value_aware(self):
         # vllm/engine/arg_utils.py aliases (-dp, -n, -r, -tp, -pp); vllm/utils/argparse_utils.py
@@ -185,7 +296,14 @@ class VllmTests(unittest.TestCase):
             ("VLLM::Worker_TP0-extra", [], ""),
             ("VLLM::EngineCore_DP0", [], ""),
             ("VLLM::Worker_DP0_TP0", [], ""),
-            ("VLLM::Worker_PP0_TP0", [], ""),
+            ("VLLM::Worker_PP", [], ""),
+            ("VLLM::Worker_PP-1", [], ""),
+            ("VLLM::Worker_PP\uff10", [], ""),
+            ("VLLM::Worker_PP0_TP", [], ""),
+            ("VLLM::Worker_TP0_PP1", [], ""),
+            ("VLLM::Worker_DP0_PP0_TP1", [], ""),
+            ("python", ["VLLM::Worker_PP0_TP1-extra"], ""),
+            ("python", ["python", "VLLM::Worker_PP0"], ""),
             ("VLLM::APIServer_0", [], ""),
             ("vllm-helper", [], ""),
         ]
@@ -194,6 +312,15 @@ class VllmTests(unittest.TestCase):
                 d = ProcDetail(10, name, cmdline=cmd)
                 self.assertEqual(d.vllm_role, role)
                 self.assertEqual(classify(d, {}), "LLM" if role else "app")
+
+    def test_pipeline_worker_titles_only_classify(self):
+        for title in ("VLLM::Worker_PP0", "VLLM::Worker_PP12", "VLLM::Worker_PP0_TP0", "VLLM::Worker_PP1_TP12"):
+            for name, cmd in ((title, []), ("python", [title]), (title, LAUNCH)):
+                with self.subTest(name=name, cmd=cmd):
+                    d = ProcDetail(10, name, cmdline=cmd, runtimes=["PyTorch", "CUDA"])
+                    self.assertEqual(classify(d, {}), "LLM")
+                    self.assertEqual(d.vllm_role, "pipeline-worker")
+                    self.assertFalse(d.has_model_evidence)
 
     def test_models_are_full_identifiers_only(self):
         for bad in (None, [], {}, {"data": None}, {"data": {}}, {"data": [None]},
@@ -489,6 +616,90 @@ class VllmTests(unittest.TestCase):
                     self.assertEqual(snap.procs[0].llm.server.models[0]["name"], "org/model")
             self.assertEqual(seen, [("/v1/models", None), ("/metrics", None)] * 4)
 
+    def test_pipeline_workers_never_probe_own_or_parent_listeners(self):
+        # The server command may omit the pipeline size. Even a single exclusive port is insufficient.
+        mapped = MappedModel("weights.safetensors", 1024, None, False)
+        for name, cmd, models in (("VLLM::Worker_PP0", LAUNCH + ["--log-file", "server.log"], []),
+                                  ("VLLM::Worker_PP0", LAUNCH + ["--log-file", "/server.log", "-c", "512",
+                                                                 "--no-kv-offload"], [mapped]),
+                                  ("python", ["VLLM::Worker_PP1_TP0"], [mapped])):
+            for listener_pid in (10, 30):
+                with self.subTest(name=name, cmd=cmd, listener_pid=listener_pid):
+                    details = {10: ProcDetail(10, name, cmdline=cmd, models=models, create_time=3),
+                               20: ProcDetail(20, "VLLM::EngineCore", create_time=2),
+                               30: ProcDetail(30, "python", cmdline=LAUNCH, create_time=1)}
+                    with patch("gputaskman.llm.probe_server") as probe, patch("gputaskman.llm.parse_load_log") as log:
+                        _, snap = self.sample(details, {listener_pid: [8000]}, {10: 20, 20: 30})
+                    probe.assert_not_called()
+                    log.assert_not_called()
+                    row = snap.procs[0]
+                    self.assertEqual(row.kind, "LLM")
+                    self.assertEqual(snap.attributed, 512 * MiB)
+                    self.assertIn("vLLM pipeline worker", to_text(snap))
+                    item = to_dict(snap)["processes"][0]
+                    if models:
+                        self.assertIn("API discovery skipped", " ".join(item["llm"]["notes"]))
+                        self.assertIn("API discovery skipped", " ".join(row.llm.notes))
+                        self.assertIsNone(row.llm.server)
+                        self.assertIsNone(row.llm.server_source)
+                        self.assertEqual(row.llm.other_files, [mapped])
+                        self.assertEqual(row.llm.flags, {})
+                        self.assertIsNone(item["llm"]["offload"])
+                    else:
+                        self.assertIsNone(row.llm)
+                        self.assertNotIn("llm", item)
+                        self.assertIn("API discovery skipped", item["vllm_note"])
+
+    def test_worker_launch_arguments_are_not_llama_settings(self):
+        inherited = LAUNCH + ["--log-file", os.path.abspath("launcher.log"), "-c", "512", "--no-kv-offload",
+                              "--cpu-offload-gb", "4"]
+        for name in ("VLLM::EngineCore", "VLLM::Worker", "VLLM::Worker_TP0"):
+            with self.subTest(name=name), patch("gputaskman.llm.parse_load_log") as log:
+                d = ProcDetail(10, name, cmdline=inherited)
+                view = build_view(d, 512 * MiB, 0, None)
+                log.assert_not_called()
+                self.assertEqual(view.flags, {})
+                self.assertIsNone(view.n_ctx)
+                self.assertIsNone(view.offload)
+
+    def test_inherited_model_argument_is_not_worker_model_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "model.safetensors")
+            with open(path, "wb") as f:
+                f.truncate(4 * MiB)
+            for name in ("VLLM::Worker_TP0", "VLLM::Worker_PP0"):
+                with self.subTest(name=name):
+                    d = ProcDetail(10, name, cmdline=LAUNCH + ["--model", path, "--diffusion-model", path])
+                    inspector = ProcInspector()
+                    with patch("gputaskman.procinfo._memory_maps", return_value=[]):
+                        inspector.scan(d)
+                    self.assertFalse(d.has_model_evidence)
+                    self.assertEqual(classify(d, {}), "LLM")
+                    maps = [SimpleNamespace(path=path, rss=1), SimpleNamespace(path="libtorch_cpu.so", rss=0)]
+                    with patch("gputaskman.procinfo._memory_maps", return_value=maps):
+                        inspector.scan(d)
+                    self.assertEqual([(m.path, m.sources) for m in d.models], [(path, ["mapped"])])
+
+    def test_pipeline_parent_cannot_link_a_worker_to_a_server(self):
+        details = {10: ProcDetail(10, "VLLM::Worker_TP0", create_time=3),
+                   20: ProcDetail(20, "VLLM::Worker_PP0", cmdline=LAUNCH, create_time=2),
+                   30: ProcDetail(30, "python", cmdline=LAUNCH + ["--cpu-offload-gb", "8"], create_time=1)}
+        with patch("gputaskman.llm.probe_server") as probe:
+            _, snap = self.sample(details, {30: [8000]}, {10: 20, 20: 30})
+        probe.assert_not_called()
+        self.assertIsNone(snap.procs[0].llm.offload)
+
+    def test_ambiguous_listeners_do_not_hide_verified_parent_settings(self):
+        details = {10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2),
+                   20: ProcDetail(20, "python", cmdline=LAUNCH + ["--cpu-offload-gb", "8"], create_time=1)}
+        nodes = chain(details, {10: 20})
+        with patch("gputaskman.llm.probe_server") as probe:
+            _, snap = self.sample(details, {20: [8000, 8001]}, {}, nodes=nodes)
+        probe.assert_not_called()
+        nodes[10].parent.assert_called_once_with()
+        self.assertEqual(snap.procs[0].llm.offload.source, "parent")
+        self.assertEqual(snap.procs[0].llm.offload.cpu_offload_gb, 8)
+
     def test_unclear_ancestry_or_listeners_never_probe(self):
         for reason in ("two servers", "shared port", "two ports", "unrelated parent",
                        "newer parent", "reused parent", "reused worker", "unknown start", "cycle",
@@ -605,6 +816,20 @@ class VllmTests(unittest.TestCase):
 
 
 class VllmUiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pipeline_title_explains_why_discovery_was_skipped(self):
+        details = {10: ProcDetail(10, "VLLM::Worker_PP0", create_time=2)}
+        _, snap = VllmTests().sample(details, {}, {})
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+                self.assertIn("vLLM pipeline worker", text)
+                self.assertIn("API discovery skipped", text)
+
     async def test_parent_report_in_table_inspector_and_json(self):
         with listener() as (port, _):
             details = {10: ProcDetail(10, "VLLM::EngineCore", create_time=2),
@@ -637,6 +862,121 @@ class VllmUiTests(unittest.IsolatedAsyncioTestCase):
                                  app.query_one("#inspector", Static).content.renderables)
                 self.assertIn("vLLM /metrics (runtime-reported): requests running 3, waiting 0, "
                               "KV-cache pool 42.0%", text)
+
+    async def test_offload_settings_in_inspector_for_verified_parent_worker(self):
+        parent_cmd = LAUNCH + ["--tensor-parallel-size", "2", "--cpu-offload-gb", "64",
+                               "--cpu-offload-params", "experts", "--kv-offloading-size", "128",
+                               "--kv-offloading-backend", "native"]
+        details = {10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2),
+                   20: ProcDetail(20, "python", cmdline=parent_cmd, create_time=1)}
+        _, snap = VllmTests().sample(details, {}, {10: 20})
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+                self.assertIn("Offload settings (runtime-configured, parent process launch flags; "
+                              "not measured residency):", text)
+                self.assertIn("CPU weight offload 64 GiB/GPU (params: experts)", text)
+                self.assertIn("KV offload 128 GiB total (native)", text)
+
+
+class VllmOffloadTests(unittest.TestCase):
+    def test_no_offload_flags_returns_none_even_with_config(self):
+        self.assertIsNone(parse_vllm_offload(LAUNCH))
+        self.assertIsNone(parse_vllm_offload(LAUNCH + ["--config", "launch.yaml"]))
+
+    def test_parses_uva_prefetch_kv_and_swap_with_underscores_and_equals(self):
+        cmd = LAUNCH + [
+            "--offload_backend=uva",
+            "--cpu_offload_gb", "32.5",
+            "--cpu-offload-params", "experts", "w2_weight",
+            "--offload-group-size=8",
+            "--offload_num_in_group", "2",
+            "--offload-prefetch-step", "1",
+            "--offload_params", "mlp.experts",
+            "--kv_offloading_size=64",
+            "--kv-offloading-backend", "lmcache",
+            "--swap_space", "8",
+            "--config", "serve.yaml",
+        ]
+        parsed = parse_vllm_offload(cmd, source="process")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.runtime, "vllm")
+        self.assertEqual(parsed.offload_backend, "uva")
+        self.assertEqual(parsed.cpu_offload_gb, 32.5)
+        self.assertEqual(parsed.cpu_offload_params, ["experts", "w2_weight"])
+        self.assertEqual(parsed.offload_group_size, 8)
+        self.assertEqual(parsed.offload_num_in_group, 2)
+        self.assertEqual(parsed.offload_prefetch_step, 1)
+        self.assertEqual(parsed.offload_params, ["mlp.experts"])
+        self.assertEqual(parsed.kv_offloading_size_gib, 64.0)
+        self.assertEqual(parsed.kv_offloading_backend, "lmcache")
+        self.assertEqual(parsed.swap_space_gib, 8.0)
+        self.assertTrue(parsed.config_file_present)
+
+        data = offload_dict(parsed)
+        self.assertEqual(data["provenance"], "runtime-configured")
+        self.assertEqual(data["runtime"], "vllm")
+        self.assertNotIn("n_cpu_moe", data)
+        text = offload_text(parsed)
+        self.assertIn("CPU weight offload 32.5 GiB/GPU (params: experts, w2_weight)", text)
+        self.assertIn("prefetch group 8 layers (2/group, prefetch 1, params: mlp.experts)", text)
+        self.assertIn("KV offload 64 GiB total (lmcache)", text)
+        self.assertIn("KV swap space 8 GiB/GPU", text)
+        self.assertIn("--config file not read", text)
+
+    def test_rejects_invalid_values_and_preserves_explicit_zero(self):
+        bad = parse_vllm_offload(LAUNCH + [
+            "--cpu-offload-gb", "NaN",
+            "--kv-offloading-size", "inf",
+            "--swap-space", "-4",
+            "--offload-num-in-group", "0",
+            "--offload-group-size", "-2",
+            "--api-key", "--cpu-offload-gb",
+        ])
+        self.assertIsNone(bad)
+        explicit_zero = parse_vllm_offload(LAUNCH + ["--cpu-offload-gb", "0"])
+        self.assertIsNotNone(explicit_zero)
+        self.assertEqual(explicit_zero.cpu_offload_gb, 0.0)
+        missing_val = parse_vllm_offload(LAUNCH + ["--cpu-offload-gb", "--kv-offloading-size", "16"])
+        self.assertIsNone(missing_val.cpu_offload_gb)
+        self.assertEqual(missing_val.kv_offloading_size_gib, 16.0)
+        many = parse_vllm_offload(LAUNCH + ["--cpu-offload-params"] + [f"p{i}" for i in range(MAX_OFFLOAD_PARAMS + 5)])
+        self.assertEqual(len(many.cpu_offload_params), MAX_OFFLOAD_PARAMS)
+
+    def test_worker_inherits_offload_only_from_verified_unambiguous_parent(self):
+        parent_cmd = LAUNCH + ["--tensor-parallel-size", "2", "--cpu-offload-gb", "64", "--kv-offloading-size", "128"]
+        details = {
+            10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2.0),
+            20: ProcDetail(20, "python", cmdline=parent_cmd, create_time=1.0),
+        }
+        _, snap = VllmTests().sample(details, {}, {10: 20})
+        self.assertEqual(snap.attributed, 512 * MiB)
+        data = to_dict(snap)["processes"][0]["llm"]["offload"]
+        self.assertEqual(data["source"], "parent")
+        self.assertEqual(data["provenance"], "runtime-configured")
+        self.assertEqual(data["cpu_offload_gb"], 64.0)
+        self.assertEqual(data["kv_offloading_size_gib"], 128.0)
+        text = to_text(snap)
+        self.assertIn("parent process launch flags; not measured residency", text)
+        self.assertIn("CPU weight offload 64 GiB/GPU", text)
+        self.assertIn("KV offload 128 GiB total", text)
+
+        ambig_details = {
+            10: ProcDetail(10, "VLLM::Worker_TP0", create_time=2.0),
+            20: ProcDetail(20, "python", cmdline=parent_cmd + ["--data-parallel-size", "2"], create_time=1.0),
+        }
+        _, snap_ambig = VllmTests().sample(ambig_details, {}, {10: 20})
+        self.assertIsNone(to_dict(snap_ambig)["processes"][0]["llm"]["offload"])
+
+        nodes = chain(details, {10: 20})
+        nodes[20].create_time.return_value = 99.0
+        _, snap_recycled = VllmTests().sample(details, {}, {10: 20}, nodes=nodes)
+        self.assertIsNone(to_dict(snap_recycled)["processes"][0]["llm"]["offload"])
 
 
 GiB = 1 << 30
@@ -1177,13 +1517,15 @@ class VllmStrategyBTests(unittest.TestCase):
                         patch("gputaskman.collector.psutil.Process", side_effect=lambda pid: nodes_m[pid]), \
                         patch("gputaskman.procinfo._create_time", side_effect=lambda pid: details_m[pid].create_time):
                     snap_m = c_m.sample()
-                self.assertEqual(snap_m.procs[0].llm.vllm_breakdown.endpoint_name, "ep-b")
+                # A model name can filter virtual rows, but cannot establish PID ownership.
+                self.assertIsNone(snap_m.procs[0].llm)
+                self.assertEqual([r.llm.vllm_breakdown.endpoint_name for r in snap_m.procs if r.host], ["ep-b"])
 
             # 3) API unreachable fallback still yields init-log + NVML breakdown
             cfg_down = AppConfig(vllm=VllmConfig(
                 auto_detect=False,
                 log_paths=[str(log)],
-                endpoints=[VllmEndpointConfig(url="http://127.0.0.1:1", name="down-ep", timeout_s=0.1)],
+                endpoints=[VllmEndpointConfig(url="http://127.0.0.1:1", name="down-ep", match_pid=10, timeout_s=0.1)],
             ))
             details_d = {10: ProcDetail(10, "VLLM::EngineCore", create_time=1795435200.0)}
             c_d = collector(details_d, {})
@@ -1223,7 +1565,7 @@ class VllmStrategyBTests(unittest.TestCase):
             with listener(locked=True, metrics=METRICS) as (port_lock, _):
                 cfg_lock = AppConfig(vllm=VllmConfig(
                     auto_detect=False,
-                    endpoints=[VllmEndpointConfig(url=f"http://127.0.0.1:{port_lock}", name="locked-ep")],
+                    endpoints=[VllmEndpointConfig(url=f"http://127.0.0.1:{port_lock}", name="locked-ep", match_pid=10)],
                 ))
                 c_l = collector(details_d, {})
                 c_l.config = cfg_lock
@@ -1247,8 +1589,7 @@ class VllmStrategyBTests(unittest.TestCase):
                         patch("gputaskman.collector.psutil.Process", side_effect=lambda pid: nodes_d[pid]), \
                         patch("gputaskman.procinfo._create_time", side_effect=lambda pid: details_d[pid].create_time):
                     snap_a = c_a.sample()
-                self.assertIsNone(snap_a.procs[0].llm.server)
-                self.assertTrue(any("Multiple config.yaml" in n for n in snap_a.procs[0].llm.notes))
+                self.assertIsNone(snap_a.procs[0].llm)
 
     def test_vllm_metrics_and_tokens_match_hf_snapshot_and_launch_model_path(self):
         hf_snap = "/cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167"
@@ -1903,3 +2244,117 @@ class VllmReportAndCompatTests(unittest.TestCase):
         self.assertEqual(_compact_inside("reported (config API): glimmer-30b-weave"), "config: glimmer-30b-weave")
         self.assertEqual(_compact_inside("reported (API): org/model"), "API: org/model")
         self.assertEqual(_compact_inside("desktop back buffers"), "desktop back buffers")
+
+
+class MultiServerTests(unittest.IsolatedAsyncioTestCase):
+    @contextlib.contextmanager
+    def pair(self, same_model=False):
+        with contextlib.ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            details, ports, endpoints, requests = {}, {}, [], []
+            for i, pid in enumerate((10, 20)):
+                name = "org/model" if same_model else f"org/model-{pid}"
+                metrics = METRICS.replace("org/model", name).replace("0.42", str(0.25 + i * 0.5))
+                port, seen = stack.enter_context(listener(metrics=metrics, model_id=name))
+                requests.append(seen)
+                log = root / f"{pid}.log"
+                log.write_text(
+                    f"2026-11-24T12:00:05Z INFO Model loading took {1 + i}.00 GiB memory and 1.0 seconds\n"
+                    "2026-11-24T12:00:06Z DEBUG Memory profiling takes 1.12 seconds. "
+                    "Total non KV cache memory: 2.10GiB; torch peak memory increase: 0.40GiB; "
+                    f"non-torch forward increase memory: 0.10 GiB; weights memory: {1+i}.00GiB.\n"
+                    "2026-11-24T12:00:07Z INFO Available KV cache memory: 2.00 GiB\n",
+                    encoding="utf-8")
+                details[pid] = ProcDetail(pid, "python", create_time=1,
+                                          cmdline=["vllm", "serve", name, "--port", str(port), "--log-file", str(log)])
+                ports[pid] = [port]
+                endpoints.append(VllmEndpointConfig(url=f"http://127.0.0.1:{port}", log_path=str(log)))
+            c = collector(details, ports)
+            c.counters.sample.return_value = (
+                {0: {pid: ProcGpu(dedicated=6 * GiB, shared=0) for pid in details}},
+                {0: AdapterGpu(dedicated=12 * GiB, shared=0)})
+            nodes = chain(details, {})
+            stack.enter_context(patch("gputaskman.collector.BACKEND", "nvml"))
+            stack.enter_context(patch("gputaskman.procinfo._create_time", return_value=1))
+            stack.enter_context(patch("gputaskman.collector.psutil.Process", side_effect=lambda pid: nodes[pid]))
+            yield c, endpoints, requests
+
+    async def test_switch_servers_preserves_model_log_metrics_and_colors(self):
+        colors = ["dodger_blue2", "#60afff", "spring_green3", "#8e6202", "grey58"]
+        labels = ["Model Weights", "Activation Peak Budget", "KV Cache Used", "KV Cache Unused", "Other / Runtime"]
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), self.pair() as (c, endpoints, requests):
+                if explicit:
+                    c.config = AppConfig(vllm=VllmConfig(auto_detect=True, endpoints=endpoints))
+                snap = c.sample()
+                again = c.sample()
+                for snapshot in (snap, again):
+                    for row in snapshot.procs:
+                        idx = int(row.pid == 20)
+                        bd = row.llm.vllm_breakdown
+                        self.assertEqual(bd.endpoint_url, endpoints[idx].url)
+                        self.assertEqual(bd.model_names, [f"org/model-{row.pid}"])
+                        self.assertEqual(bd.weights_bytes, (idx + 1) * GiB)
+                        self.assertEqual(bd.kv_pool_usage_ratio, 0.25 + 0.5 * idx)
+                        self.assertEqual(bd.activation_peak_bytes, 512 * MiB)
+                self.assertEqual(requests, [[("/v1/models", None), ("/metrics", None)]] * 2)
+                with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+                    app = GpuTaskManager(config=c.config)
+                    async with app.run_test(size=(200, 55)) as pilot:
+                        app.apply(snap)
+                        await pilot.pause()
+                        for pid in (10, 20, 10):
+                            app.selected_key = str(pid)
+                            app.render_inspector()
+                            await pilot.pause()
+                            lines = app.query_one("#inspector", Static).content.renderables
+                            text = "\n".join(line.plain for line in lines)
+                            self.assertIn(f"org/model-{pid}", text)
+                            self.assertNotIn(f"org/model-{30-pid}", text)
+                            bar = next(line for line in lines if line.plain.startswith("VRAM █"))
+                            self.assertEqual([s.style for s in bar.spans if "█" in bar.plain[s.start:s.end]], colors)
+                            legend = next(line for line in lines if "Activation Peak Budget" in line.plain)
+                            self.assertEqual([s.style for s in legend.spans], colors)
+                            for span, label in zip(legend.spans, labels):
+                                self.assertTrue(legend.plain[span.end:].startswith(label))
+                            for label, color in zip(labels[:3] + ["KV Cache Unused", "Other/Unattributed"], colors):
+                                detail = next(line for line in lines if line.plain.startswith("  ■ " + label.removesuffix(" Budget")))
+                                self.assertEqual(detail.spans[0].style, color)
+                                self.assertEqual(detail.spans[1].style, "grey70" if color == "grey58" else "bold " + color)
+
+    def test_launch_port_cannot_restore_missing_shared_or_ambiguous_listener(self):
+        for ports in ({20: [8000], 30: [8000]}, {20: [8000, 8001]}, {30: [8000]}, {}):
+            with self.subTest(ports=ports):
+                details = {10: ProcDetail(10, "VLLM::EngineCore", create_time=2),
+                           20: ProcDetail(20, "python", create_time=1, cmdline=LAUNCH + ["--port", "8000"])}
+                c = collector(details, ports)
+                ep = VllmEndpointConfig(url="http://127.0.0.1:8000")
+                c.config = AppConfig(vllm=VllmConfig(endpoints=[ep]))
+                nodes = chain(details, {10: 20})
+                with patch("gputaskman.collector.BACKEND", "nvml"), \
+                        patch("gputaskman.collector.psutil.Process", side_effect=lambda pid: nodes[pid]), \
+                        patch("gputaskman.procinfo._create_time", side_effect=lambda pid: details[pid].create_time), \
+                        patch("gputaskman.llm._get", side_effect=[{"data": [{"id": "org/model"}]}, METRICS]):
+                    snap = c.sample()
+                self.assertIsNone(snap.procs[0].llm)
+                self.assertEqual(snap.procs[1].origin, "config")
+                self.assertIsNone(snap.procs[1].llm.vllm_breakdown.total_vram_used_bytes)
+
+    def test_yaml_same_model_never_follows_unselected_server(self):
+        with self.pair(same_model=True) as (c, endpoints, requests):
+            c.config = AppConfig(vllm=VllmConfig(auto_detect=True, endpoints=endpoints[:1]))
+            with patch("gputaskman.collector.parse_vllm_init_log", wraps=parse_vllm_init_log) as logs:
+                snap = c.sample()
+                self.assertEqual(snap.attributed, 12 * GiB)
+                self.assertEqual(snap.vram_used, 12 * GiB)
+                self.assertEqual(to_text(snap).count("vLLM Memory Breakdown"), 1)
+                for data in (to_dict(snap), make_sample(c.sample)()):
+                    excluded = next(p for p in data["processes"] if p["pid"] == 20)
+                    self.assertNotIn("llm", excluded)
+                    self.assertEqual(excluded["inside"], "")
+                    self.assertEqual(excluded["vram_bytes"], 6 * GiB)
+                c.counters.sample.return_value[0][0].pop(10)
+                remaining = c.sample()
+                self.assertIsNone(next(p for p in remaining.procs if p.pid == 20).llm)
+                self.assertEqual({call.args[0] for call in logs.call_args_list}, {endpoints[0].log_path})
+            self.assertEqual(requests, [[("/v1/models", None), ("/metrics", None)], []])

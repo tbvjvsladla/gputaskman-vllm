@@ -255,5 +255,50 @@ def _times(data):
     return metrics["seconds_above"], metrics["coverage_seconds"]
 
 
+class CompareNonStringProcessTests(unittest.TestCase):
+    def test_compare_handles_nonstring_process_names_and_hosts(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, "base.jsonl")
+            cand = os.path.join(d, "cand.jsonl")
+            s0 = snap(0, procs=[proc(1, 101, GiB, host=False), proc(2, "", GiB, host="windows")])
+            s1 = snap(0, procs=[proc(1, {"bad": 1}, 2 * GiB, host=["linux"]), proc(2, "ok", GiB, host="windows")])
+            with open(base, "w", encoding="utf-8") as f:
+                f.write(json.dumps(s0) + "\n")
+            with open(cand, "w", encoding="utf-8") as f:
+                f.write(json.dumps(s1) + "\n")
+            data = compare_paths(base, cand)
+            text = to_text(data)
+            self.assertIn("?", text)
+            self.assertIn("W:ok", text)
+
+    def test_compare_handles_overflowing_deltas_spans_means_and_bool_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = write(
+                os.path.join(d, "base.jsonl"),
+                [snap(t, -1e308, [proc(1, "app", -1e308)]) for t in (-1e308, -0.5e308, 0.0, 0.5e308, 1e308)],
+            )
+            cand = write(
+                os.path.join(d, "cand.jsonl"),
+                [snap(0, 1e308, [proc(1, "app", 1e308)]), snap(1, 1e308, [proc(1, "app", 1e308)])],
+            )
+            data = compare_paths(base, cand, threshold_gib=0)
+            json.dumps(data, allow_nan=False)
+            self.assertIsNone(data["baseline"]["seconds"])
+            metrics = {m["name"]: m for m in data["metrics"]}
+            self.assertEqual(metrics["average_device_vram_bytes"]["candidate"], 1e308)
+            self.assertIsNone(metrics["peak_device_vram_bytes"]["change"])
+            self.assertIsNone(data["groups"][0]["change_vram_bytes"])
+            self.assertIsNone(metrics["coverage_seconds"]["baseline"])
+            self.assertIsNone(metrics["seconds_above"]["baseline"])
+            text = to_text(data)
+            self.assertIn("over n/a", text)
+
+            for bad_run in (True, False, 1.5, "1"):
+                with self.assertRaisesRegex(ValueError, "--baseline-run"):
+                    compare_paths(base, cand, baseline_run=bad_run)
+            with self.assertRaisesRegex(ValueError, "finite number zero or greater"):
+                compare_paths(base, cand, threshold_gib=10**300)
+
+
 if __name__ == "__main__":
     unittest.main()

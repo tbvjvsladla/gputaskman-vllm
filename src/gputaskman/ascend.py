@@ -63,6 +63,12 @@ class AscendChip:
     product: str = ""
 
 
+_PCI_BUS_RE = re.compile(r"[0-9a-fA-F]+:[0-9a-fA-F]+:[0-9a-fA-F]+\.[0-9a-fA-F]+")
+# Bounded so int() never sees a token past CPython's digit limit.
+_ASCII_INT_RE = re.compile(r"[0-9]{1,9}")
+_ASCII_SIGNED_INT_RE = re.compile(r"-?[0-9]{1,9}")
+
+
 def parse_info(text: str) -> list[dict]:
     """Parse `npu-smi info` into one dict per chip.
 
@@ -78,33 +84,38 @@ def parse_info(text: str) -> list[dict]:
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) < 3:
             continue
-        m = re.match(r"^(\d+)\s+(\d+)$", cells[0])
-        if m and re.fullmatch(r"[0-9a-fA-F]+:[0-9a-fA-F]+:[0-9a-fA-F]+\.[0-9a-fA-F]+", cells[1]):
+        m = re.match(r"^([0-9]{1,9})\s+([0-9]{1,9})$", cells[0])
+        if m and _PCI_BUS_RE.fullmatch(cells[1]):
             if head is None:
                 continue
-            hm = re.match(r"^(\d+)\s+(\S+)$", head[0])
+            hm = re.match(r"^([0-9]{1,9})\s+(\S+)$", head[0])
             if not hm:
                 head = None
                 continue
-            mt = re.search(r"(\d+)\s*/\s*(\d+)", cells[2])
+            mt = re.search(r"(?<![0-9])([0-9]{1,15})\s*/\s*([0-9]{1,15})(?![0-9])", cells[2])
             ht = head[2].split()
+            ct = cells[2].split()
+            aicore_ok = bool(ct and _ASCII_INT_RE.fullmatch(ct[0]) and (mt is None or mt.start() > 0))
             chips.append({
                 "npu": int(hm.group(1)), "name": hm.group(2),
                 "health": head[1], "power": ht[0] if ht else None,
-                "temp": int(ht[1]) if len(ht) > 1 and ht[1].lstrip("-").isdigit() else None,
+                "temp": int(ht[1]) if len(ht) > 1 and _ASCII_SIGNED_INT_RE.fullmatch(ht[1]) else None,
                 "chip": int(m.group(1)), "device": int(m.group(2)), "bus": cells[1],
-                "aicore": int(cells[2].split()[0]) if cells[2].split() and cells[2].split()[0].isdigit() else None,
+                "aicore": int(ct[0]) if aicore_ok else None,
                 "mem_used": int(mt.group(1)) if mt else None,
                 "mem_total": int(mt.group(2)) if mt else None,
             })
             head = None
-        elif re.match(r"^(\d+)\s+(\S+)$", cells[0]) and not cells[1].startswith("0000:"):
+        # A tail-shaped row (chip and device ids, then a PCI-like cell) is never a head, even when its
+        # bus is malformed: head rows carry a health word in the second cell.
+        elif (re.match(r"^(\d+)\s+(\S+)$", cells[0]) and not _PCI_BUS_RE.fullmatch(cells[1])
+              and not (re.fullmatch(r"\d+\s+\d+", cells[0]) and ":" in cells[1])):
             head = cells
     return chips
 
 
 _WATCH_RE = re.compile(
-    r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
+    r"^\s*([0-9]{1,9})\s+([0-9]{1,9})\s+(\S+)\s+(-?[0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s+([0-9]{1,9})\s*$")
 
 
 def parse_watch_line(line: str) -> dict | None:

@@ -270,6 +270,28 @@ class ConfigWiringTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_cli_requires_explicit_yaml_and_accepts_relative_or_absolute_paths(self):
+        work = self.root / "other"
+        work.mkdir()
+        (work / "gputaskman.yaml").write_text("invalid: ignored", encoding="utf-8")
+        with contextlib.chdir(work), patch.dict("os.environ", {ENV_CONFIG_PATH: "missing.yaml"}), \
+                patch("gputaskman.app.GpuTaskManager") as app:
+            with patch("sys.argv", ["gputaskman"]):
+                main()
+            self.assertIsNone(app.call_args.kwargs["config"])
+            for path in ("../gputaskman.yaml", str(self.cfg_file)):
+                with patch("sys.argv", ["gputaskman", "--config", path]):
+                    main()
+                self.assertEqual(app.call_args.kwargs["config"].source, str(self.cfg_file.resolve()))
+
+    def test_cli_cannot_expand_yaml_with_endpoint_flag(self):
+        for args in ([], ["record", "-o", str(self.root / "out")]):
+            with patch("sys.argv", ["gputaskman", *args, "--config", str(self.cfg_file),
+                                    "--vllm-endpoint", "10=http://127.0.0.1:8001"]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                main()
+            self.assertEqual(exc.exception.code, 2)
+
     def test_cli_json_and_tui_forward_config(self):
         out = io.StringIO()
         with patch("sys.argv", ["gputaskman", "--json", "--no-system", "--config", str(self.cfg_file)]), \

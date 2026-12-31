@@ -1,0 +1,34 @@
+# gputaskman-vllm configuration example
+#
+# Save anywhere and run from any directory:
+#   gputaskman --config /path/to/gputaskman.yaml
+#
+# Copy usr_config/example.yaml to usr_config/local.yaml and edit the copy.
+# With --config only listed vLLM endpoints receive detailed monitoring.
+# Without --config local discovery is automatic. No YAML file is loaded.
+# Relative log_path / log_paths entries are resolved relative to THIS YAML file's directory.
+
+vllm:
+  # Shared log paths are used only with a single endpoint.
+  # log_paths:
+  #   - /tmp/vllm_e2e.log
+
+  endpoints:
+    # Example 1: Local Native venv or Docker container vLLM (with DEBUG/INFO startup log)
+    - name: local-vllm
+      url: http://127.0.0.1:8000
+      log_path: /tmp/vllm_e2e.log
+      # Optional filters / tuning:
+      # gpu_index: 0
+      # match_pid: 308868
+      # match_model: Qwen/Qwen2.5-0.5B-Instruct
+      # timeout_s: 2.0
+
+    # Example 2: Authenticated Docker vLLM endpoint (reads startup logs via `docker logs` with caching)
+    # - name: docker-vllm
+    #   url: http://127.0.0.1:8001
+    #   docker_container: my-vllm-container
+    #   api_key_env: VLLM_API_KEY
+    #   gpu_index: 0
+    #   # Or point to a host-mounted log file instead of docker_container:
+    #   # log_path: ./logs/vllm_docker.log

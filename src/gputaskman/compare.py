@@ -7,11 +7,9 @@ A `null` stays unknown and a measured 0 stays 0. Inferred memory and compressed 
 
 from __future__ import annotations
 
-import math
-
 from .diff import adapter_identity, compare_adapter_identities
 from .llm import gb
-from .summary import _VRAM_USED, _number, _processes, _span, _when, load, split_runs
+from .summary import _VRAM_USED, _mean, _number, _processes, _span, load, run_menu, split_runs
 
 GiB = 1 << 30
 
@@ -66,22 +64,12 @@ def _choose(path: str, number: int | None, flag: str, role: str):
     runs = split_runs(samples)
     if number is None:
         if len(runs) != 1:
-            raise ValueError(_menu(path, flag, runs))
+            raise ValueError(run_menu(runs, path=path, flag=flag))
         number = 1
-    elif not 1 <= number <= len(runs):
-        raise ValueError(f"{flag} must be from 1 to {len(runs)} for {path}\n{_menu(path, flag, runs)}")
+    elif isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= len(runs):
+        raise ValueError(f"{flag} must be from 1 to {len(runs)} for {path}\n{run_menu(runs, path=path, flag=flag)}")
     warn = _skipped(role, path, skipped)
     return runs[number - 1], warn, number, len(runs), skipped
-
-
-def _menu(path: str, flag: str, runs: list[list[dict]]) -> str:
-    lines = [f"{path} has {len(runs)} runs; pass {flag} N"]
-    for i, run in enumerate(runs, 1):
-        seconds = run[-1]["taken"] - run[0]["taken"]
-        lines.append(f"  {i}: {run[0].get('gpu') or 'unknown GPU'} ({run[0].get('backend')}), "
-                     f"{len(run)} sample(s) over {_span(seconds)}, "
-                     f"{_when(run[0]['taken'])} to {_when(run[-1]['taken'])}")
-    return "\n".join(lines)
 
 
 def _adapter_check(baseline: list[dict], candidate: list[dict]) -> tuple[str, str | None]:
@@ -111,10 +99,10 @@ def _identities(run: list[dict]) -> list[dict]:
 def _threshold_bytes(gib: float | None):
     if gib is None:
         return None
-    if isinstance(gib, bool) or not isinstance(gib, (int, float)) or not math.isfinite(gib) or gib < 0:
+    if _number(gib) is None or gib < 0:
         raise ValueError("--vram-above-gib must be a finite number zero or greater")
-    raw = gib * GiB
-    if not math.isfinite(raw):
+    raw = _number(gib * GiB)
+    if raw is None:
         raise ValueError("--vram-above-gib must be a finite number zero or greater")
     return int(raw) if raw == int(raw) else raw
 
@@ -123,7 +111,7 @@ def _vram_stats(run: list[dict]) -> tuple:
     values = [v for v in (_number(_VRAM_USED(s)) for s in run) if v is not None]
     if not values:
         return None, None
-    return max(values), sum(values) / len(values)
+    return max(values), _mean(values)
 
 
 def _threshold_time(run: list[dict], threshold) -> tuple:
@@ -143,9 +131,14 @@ def _threshold_time(run: list[dict], threshold) -> tuple:
         after = _number(_VRAM_USED(later))
         if None in (start, end, before, after) or end <= start:
             continue
-        duration = end - start
+        duration = _number(end - start)
+        if duration is None:
+            return None, None
+        next_cover = _number(cover + duration)
+        if next_cover is None:
+            return None, None
         usable = True
-        cover += duration
+        cover = next_cover
         if before > threshold:
             above += duration
     return (above, cover) if usable else (None, cover)
@@ -163,7 +156,7 @@ def _groups(baseline: list[dict], candidate: list[dict]) -> list[dict]:
             side, b_peak, c_peak = "baseline", before[key], None
         else:
             side, b_peak, c_peak = "candidate", None, after[key]
-        change = None if side != "both" or b_peak is None or c_peak is None else c_peak - b_peak
+        change = None if side != "both" or b_peak is None or c_peak is None else _number(c_peak - b_peak)
         rows.append({"name": name, "host": host, "side": side,
                      "baseline_peak_vram_bytes": b_peak, "candidate_peak_vram_bytes": c_peak,
                      "change_vram_bytes": change})
@@ -174,7 +167,7 @@ def _groups(baseline: list[dict], candidate: list[dict]) -> list[dict]:
 
 
 def _pair(name: str, label: str, unit: str, baseline, candidate) -> dict:
-    change = None if baseline is None or candidate is None else candidate - baseline
+    change = None if baseline is None or candidate is None else _number(candidate - baseline)
     return {"name": name, "label": label, "unit": unit,
             "baseline": baseline, "candidate": candidate, "change": change}
 
@@ -183,7 +176,7 @@ def _run_info(path: str, run: list[dict], index: int, run_count: int, skipped: i
     return {"path": path, "run": index, "run_count": run_count, "gpu": run[0].get("gpu"),
             "backend": run[0].get("backend"), "samples": len(run),
             "start": run[0]["taken"], "end": run[-1]["taken"],
-            "seconds": run[-1]["taken"] - run[0]["taken"], "skipped_lines": skipped}
+            "seconds": _number(run[-1]["taken"] - run[0]["taken"]), "skipped_lines": skipped}
 
 
 def _skipped(role: str, path: str, count: int) -> str | None:

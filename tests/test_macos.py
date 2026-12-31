@@ -177,6 +177,77 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(macos.graphics_bytes(missing), 10)
         none = {"categories": {"MALLOC_SMALL": {"dirty": 1, "swapped": 9}}}
         self.assertEqual(macos.graphics_swapped(none), 0)
+        self.assertEqual(macos.graphics_bytes(none), 0)
+
+    def test_graphics_bytes_and_measure_reject_missing_or_malformed_payloads(self):
+        for bad in (None, float("nan"), float("inf"), float("-inf"), -1, True, "0"):
+            bad_row = {"categories": {"IOAccelerator (graphics)": {"dirty": bad}}}
+            self.assertIsNone(macos.graphics_bytes(bad_row), bad)
+        self.assertIsNone(macos.graphics_bytes({"categories": {"IOAccelerator (graphics)": {}}}))
+        self.assertIsNone(macos.graphics_bytes({"categories": ["not-a-dict"]}))
+        self.assertIsNone(macos.graphics_swapped({"categories": ["not-a-dict"]}))
+
+        for payload in (
+            ["not-a-dict"],
+            {"processes": "not-a-list"},
+            {"processes": ["not-a-dict", {"pid": 42, "categories": {"IOAccelerator (graphics)": {"dirty": None}}}]},
+            {"processes": [{"pid": 42, "categories": {"IOAccelerator (graphics)": {}}}]},
+        ):
+            def run(args, payload=payload, **kw):
+                with open(args[args.index("-j") + 1], "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+
+            poller = macos.FootprintPoller(run=run, clock=lambda: 0.0)
+            self.assertIsNone(poller.measure(42), payload)
+
+    def test_oversized_graphics_counters_are_unknown(self):
+        huge = 10 ** 400
+        limit = (1 << 64) - 1
+        dirty_huge = {"categories": {"IOAccelerator (graphics)": {"dirty": huge, "swapped": 0}}}
+        swapped_huge = {"categories": {"IOAccelerator (graphics)": {"dirty": 10, "swapped": huge}}}
+        self.assertIsNone(macos.graphics_bytes(dirty_huge))
+        self.assertEqual(macos.graphics_swapped(dirty_huge), 0)
+        self.assertEqual(macos.graphics_bytes(swapped_huge), 10)
+        self.assertIsNone(macos.graphics_swapped(swapped_huge))
+        mixed_dirty = {"categories": {
+            "IOAccelerator (graphics)": {"dirty": 10, "swapped": 1},
+            "Owned physical footprint (unmapped) (graphics)": {"dirty": huge, "swapped": 2}}}
+        mixed_swapped = {"categories": {
+            "IOAccelerator (graphics)": {"dirty": 10, "swapped": 1},
+            "Owned physical footprint (unmapped) (graphics)": {"dirty": 7, "swapped": huge}}}
+        self.assertIsNone(macos.graphics_bytes(mixed_dirty))
+        self.assertEqual(macos.graphics_bytes(mixed_swapped), 17)
+        self.assertIsNone(macos.graphics_swapped(mixed_swapped))
+        self.assertEqual(macos.graphics_bytes(
+            {"categories": {"IOAccelerator (graphics)": {"dirty": limit}}}), limit)
+        self.assertEqual(macos.graphics_swapped(
+            {"categories": {"IOAccelerator (graphics)": {"dirty": 1, "swapped": limit}}}), limit)
+        self.assertIsNone(macos.graphics_bytes(
+            {"categories": {"IOAccelerator (graphics)": {"dirty": 1 << 64}}}))
+        self.assertIsNone(macos.graphics_swapped(
+            {"categories": {"IOAccelerator (graphics)": {"dirty": 1, "swapped": 1 << 64}}}))
+        half = 1 << 63
+        overflow_sum = {"categories": {
+            "IOAccelerator (graphics)": {"dirty": half, "swapped": half},
+            "Owned physical footprint (unmapped) (graphics)": {"dirty": half, "swapped": half}}}
+        self.assertIsNone(macos.graphics_bytes(overflow_sum))
+        self.assertIsNone(macos.graphics_swapped(overflow_sum))
+        self.assertEqual(macos.graphics_bytes(
+            {"categories": {"IOAccelerator (graphics)": {"dirty": 1.5}}}), 1)
+
+        def dirty_run(args, **kw):
+            with open(args[args.index("-j") + 1], "w", encoding="utf-8") as f:
+                json.dump({"processes": [{"pid": 42, "categories": {
+                    "IOAccelerator (graphics)": {"dirty": 10 ** 400, "swapped": 1}}}]}, f)
+
+        self.assertIsNone(macos.FootprintPoller(run=dirty_run, clock=lambda: 0.0).measure(42))
+
+        def swapped_run(args, **kw):
+            with open(args[args.index("-j") + 1], "w", encoding="utf-8") as f:
+                json.dump({"processes": [{"pid": 42, "categories": {
+                    "IOAccelerator (graphics)": {"dirty": 10, "swapped": 10 ** 400}}}]}, f)
+
+        self.assertEqual(macos.FootprintPoller(run=swapped_run, clock=lambda: 0.0).measure(42), (10, None))
 
     def test_physical_memory_without_sysconf(self):
         with patch.object(macos.os, "sysconf", side_effect=AttributeError, create=True):
@@ -302,6 +373,84 @@ class CountersTests(unittest.TestCase):
         with patch.object(macos, "_ioreg", side_effect=[[amd, intel], []]):
             self.assertEqual(macos.enumerate_adapters(), [])
 
+    def test_an_accelerator_reached_by_two_registry_paths_is_listed_once(self):
+        # Issue #172: ioreg lists an Intel Mac's AMD accelerator twice under one registry ID.
+        amd = {"IORegistryEntryID": 22, "IOClass": "AMDRadeonX6000_AMDNavi14GraphicsAccelerator",
+               "PerformanceStatistics": {"inUseVidMemoryBytes": 300}}
+        intel = {"IORegistryEntryID": 11, "IOClass": "IntelAccelerator", "PerformanceStatistics": {}}
+        gpu = {"IOClass": "IOPCIDevice", "model": b"AMD Radeon Pro 5500M\0", "VRAM,totalMB": 4096,
+               "IORegistryEntryChildren": [amd]}
+        pci = [gpu, {"IOClass": "IOService", "IORegistryEntryChildren": [gpu]}]
+        with patch.object(macos, "_ioreg", side_effect=[[amd, dict(amd), intel], pci]):
+            found = macos.enumerate_adapters()
+        self.assertEqual([(a.luid, a.name, a.vendor_id, a.dedicated_vram) for a in found],
+                         [(22, "AMD Radeon Pro 5500M", macos.VENDOR_AMD, 4 * GiB),
+                          (11, "IntelAccelerator", macos.VENDOR_INTEL, 0)])
+        c, _ = self.counters({}, {})
+        c.select_adapter(found[0], multiple=True)
+        with patch.object(macos, "_read_pci_parents", return_value={}):
+            _, measured = self.sample(c, [amd, dict(amd), intel], [], now=1)
+        self.assertEqual(measured[22].dedicated, 300)
+
+    def test_pci_parent_uses_ioobjectclass_and_ioreg_tree_chain(self):
+        # Issue #172 (ioreg3/ioreg4, 2019 MacBook Pro 16" dual-GPU): IOPCIDevice nubs carry IOObjectClass
+        # (not IOClass), sit behind PCIe bridges, and ioreg -a -t stores each ancestor's child as a dict.
+        def chain(*nodes):
+            cur = dict(nodes[-1])
+            for node in reversed(nodes[:-1]):
+                cur = {**node, "IORegistryEntryChildren": cur}
+            return cur
+
+        amd = {"IORegistryEntryID": 0x1000007c2, "IOClass": "AMDRadeonX6000_AMDNavi14GraphicsAccelerator",
+               "IOObjectClass": "AMDRadeonX6000_AMDNavi14GraphicsAccelerator",
+               "PerformanceStatistics": {"inUseVidMemoryBytes": 940 * 1024**2, "GPU Activity(%)": 5}}
+        intel = {"IORegistryEntryID": 0x100000743, "IOClass": "IntelAccelerator",
+                 "IOObjectClass": "IntelAccelerator",
+                 "PerformanceStatistics": {"gartUsedBytes": 512 * 1024**2, "gartSizeBytes": 1536 * 1024**2}}
+        root = ({"IOObjectClass": "IORegistryEntry", "IORegistryEntryName": "Root"},
+                {"IOObjectClass": "IOPlatformExpertDevice", "IORegistryEntryName": "MacBookPro16,1"},
+                {"IOObjectClass": "AppleACPIPCI", "IORegistryEntryName": "AppleACPIPCI"})
+        bridges = ({"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "PEG0", "IOName": "pci-bridge"},
+                   {"IOObjectClass": "IOPCI2PCIBridge", "IORegistryEntryName": "IOPP"},
+                   {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "EGP0", "IOName": "pci-bridge"},
+                   {"IOObjectClass": "IOPCI2PCIBridge", "IORegistryEntryName": "IOPP"},
+                   {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "EGP1", "IOName": "pci-bridge"},
+                   {"IOObjectClass": "IOPCI2PCIBridge", "IORegistryEntryName": "IOPP"})
+        gfx0 = {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "GFX0", "IOName": "display",
+                "model": b"AMD Radeon Pro 5500M\0", "VRAM,totalMB": 4080, "ATY,memsize": 4278190080}
+        ctrl = {"IOObjectClass": "AMDRadeonX6000_AmdRadeonControllerNavi14",
+                "IOClass": "AMDRadeonX6000_AmdRadeonControllerNavi14"}
+        igpu = {"IOObjectClass": "IOPCIDevice", "IORegistryEntryName": "IGPU", "IOName": "display",
+                "model": b"Intel UHD Graphics 630\0"}
+        tree = plistlib.loads(plistlib.dumps([
+            chain(*root, *bridges, gfx0, ctrl, amd),
+            chain(*root, *bridges, gfx0, amd),
+            chain(*root, igpu, intel),
+        ]))
+
+        with patch.object(macos, "_ioreg", side_effect=[[amd, dict(amd), intel], tree]) as ioreg:
+            found = macos.enumerate_adapters()
+        self.assertEqual(ioreg.call_args_list[1].args,
+                         ("-l", "-p", "IOService", "-t", "-d", "1", "-c", "IOAccelerator"))
+        self.assertEqual([(a.luid, a.name, a.vendor_id, a.dedicated_vram) for a in found],
+                         [(0x1000007c2, "AMD Radeon Pro 5500M", macos.VENDOR_AMD, 4080 * 1024**2),
+                          (0x100000743, "Intel UHD Graphics 630", macos.VENDOR_INTEL, 1536 * 1024**2)])
+
+        c, _ = self.counters({}, {})
+        c.select_adapter(found[0], multiple=True)
+        with patch.object(macos, "_ioreg", return_value=tree):
+            _, measured = self.sample(c, [amd, dict(amd), intel], [], now=1)
+        self.assertEqual(measured[0x1000007c2].dedicated, 940 * 1024**2)
+        self.assertEqual((c.device.name, c.device.mem_total), ("AMD Radeon Pro 5500M", 4080 * 1024**2))
+        self.assertNotIn("total is unavailable", c.status)
+
+        # ATY,memsize fallback when VRAM,totalMB is absent, plus list children and conflict rejection.
+        memsize_only = {k: v for k, v in gfx0.items() if k != "VRAM,totalMB"}
+        list_tree = [{"IOObjectClass": "IOPCIDevice", **memsize_only, "IORegistryEntryChildren": [amd]}]
+        self.assertEqual(macos.parse_accelerator([amd], macos._pci_parents(list_tree)).total, 4278190080)
+        conflict = {"IOObjectClass": "IOPCIDevice", "VRAM,totalMB": 8192, "IORegistryEntryChildren": [amd]}
+        self.assertNotIn(0x1000007c2, macos._pci_parents([list_tree[0], conflict]))
+
     def test_selected_unidentified_intel_gpu_does_not_fall_back_by_name(self):
         c, _ = self.counters({}, {})
         c.select_adapter(Adapter(1, "Intel Iris", macos.VENDOR_INTEL, 0, 0, False))
@@ -374,6 +523,17 @@ class CountersTests(unittest.TestCase):
         self.assertNotIn("engine", g.available)  # establish a fresh baseline without a fabricated spike
         procs, _ = self.sample(c, accel(), [client(1, "a", 21 * 10**9, cid=7)], now=4.0)
         self.assertAlmostEqual(procs[macos.ADAPTER_KEY][1].gpu_pct, 100.0)
+
+    def test_malformed_gpu_time_is_unknown_and_restarts_the_baseline(self):
+        c, _ = self.counters({}, {1: ME})
+        self.sample(c, accel(), [client(1, "a", 5 * 10**9, cid=7)], now=1.0)
+        for bad in (None, "bad", float("nan")):
+            procs, _ = self.sample(c, accel(), [client(1, "a", bad, cid=7)], now=2.0)
+            self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)  # unknown, not a measured 0%
+        procs, _ = self.sample(c, accel(), [client(1, "a", 20 * 10**9, cid=7)], now=3.0)
+        self.assertNotIn("engine", procs[macos.ADAPTER_KEY][1].available)  # fresh baseline, no lifetime spike
+        procs, _ = self.sample(c, accel(), [client(1, "a", 20 * 10**9, cid=7)], now=4.0)
+        self.assertEqual(procs[macos.ADAPTER_KEY][1].gpu_pct, 0.0)
 
     def test_root_measures_every_process(self):
         c, poller = self.counters({}, {167: ROOT, 486: ME}, root=True)
@@ -511,6 +671,52 @@ class PollerTests(unittest.TestCase):
         self.assertIsNone(p.get(42, "b"))
         p.set_targets([(42, "b", True)])  # reused PID: the old size is gone
         self.assertIsNone(p.get(42, "a"))
+
+    def test_oversized_footprint_counters_do_not_stop_the_next_poll(self):
+        payloads = [
+            {"processes": [{"pid": 42, "categories": {
+                "IOAccelerator (graphics)": {"dirty": 10 ** 400, "swapped": 1}}}]},
+            {"processes": [{"pid": 42, "categories": {
+                "IOAccelerator (graphics)": {"dirty": 100, "swapped": 0}}}]},
+        ]
+        calls = []
+
+        def run(args, **kw):
+            payload = payloads[len(calls)]
+            calls.append(payload)
+            with open(args[args.index("-j") + 1], "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+        p = macos.FootprintPoller(run=run, clock=lambda: 0.0)
+        p.set_targets([(42, "a", True)])
+        p.poll_once()
+        self.assertIsNone(p.get(42, "a"))
+        p.poll_once()
+        self.assertEqual(p.get(42, "a"), (100, 0))
+        self.assertEqual(len(calls), 2)
+
+    def test_oversized_swapped_keeps_dirty_and_the_next_poll_can_succeed(self):
+        payloads = [
+            {"processes": [{"pid": 42, "categories": {
+                "IOAccelerator (graphics)": {"dirty": 10, "swapped": 10 ** 400}}}]},
+            {"processes": [{"pid": 42, "categories": {
+                "IOAccelerator (graphics)": {"dirty": 10, "swapped": 3}}}]},
+        ]
+        calls = []
+
+        def run(args, **kw):
+            payload = payloads[len(calls)]
+            calls.append(payload)
+            with open(args[args.index("-j") + 1], "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+        p = macos.FootprintPoller(run=run, clock=lambda: 0.0)
+        p.set_targets([(42, "a", True)])
+        p.poll_once()
+        self.assertEqual(p.get(42, "a"), (10, None))
+        p.poll_once()
+        self.assertEqual(p.get(42, "a"), (10, 3))
+        self.assertEqual(len(calls), 2)
 
     def test_a_reported_swapped_zero_is_kept(self):
         def run(args, **kw):
@@ -665,6 +871,31 @@ class ReportTests(unittest.TestCase):
         line = next(line for line in text.splitlines() if "python3.13" in line and line.lstrip()[:1].isdigit())
         self.assertIn("3.00 GB", line)
         self.assertEqual(to_dict(snap)["processes"][0]["vram_bytes"], 2 * GiB)
+
+    def test_invalid_footprint_readings_stay_unknown_in_text_and_json(self):
+        unknown = ProcRow(79379, "python3.13", "AI", ProcGpu(attributed=False, engines={"gpu": 10.0}),
+                          ProcDetail(79379, "python3.13"))
+        snap = Snapshot(taken=1, adapter=Adapter(1, "Apple M4", macos.VENDOR_APPLE, 16 * GiB, 0, False),
+                        adapters=[], nv=None, driver="macOS 26.3.1", cuda="",
+                        vram_total=16 * GiB, vram_used=5 * GiB, shared_used=0, backend="metal", procs=[unknown])
+        line = next(line for line in to_text(snap).splitlines()
+                    if "python3.13" in line and line.lstrip()[:1].isdigit())
+        self.assertIn("n/a", line)
+        data = to_dict(snap)["processes"][0]
+        self.assertIsNone(data["vram_bytes"])
+        self.assertIsNone(data["graphics_swapped_bytes"])
+        kept = ProcRow(79379, "python3.13", "AI",
+                       ProcGpu(dedicated=2 * GiB, engines={"gpu": 10.0}, graphics_swapped=None),
+                       ProcDetail(79379, "python3.13"))
+        kept_snap = Snapshot(taken=1, adapter=Adapter(1, "Apple M4", macos.VENDOR_APPLE, 16 * GiB, 0, False),
+                             adapters=[], nv=None, driver="macOS 26.3.1", cuda="",
+                             vram_total=16 * GiB, vram_used=5 * GiB, shared_used=0, backend="metal", procs=[kept])
+        kept_line = next(line for line in to_text(kept_snap).splitlines()
+                         if "python3.13" in line and line.lstrip()[:1].isdigit())
+        self.assertIn("N/A", kept_line)
+        kept_data = to_dict(kept_snap)["processes"][0]
+        self.assertEqual(kept_data["vram_bytes"], 2 * GiB)
+        self.assertIsNone(kept_data["graphics_swapped_bytes"])
 
     def test_mac_vendor_labels_and_notes(self):
         for vendor, label, note in ((macos.VENDOR_AMD, "VRAM", "Per-process VRAM is unknown"),

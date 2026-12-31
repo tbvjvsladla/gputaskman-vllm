@@ -12,12 +12,14 @@ report device-wide numbers, plus the Linux processes that hold /dev/dxg open, ma
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections import defaultdict
 from functools import lru_cache
 
 from .dxgi import VENDOR_NVIDIA, Adapter
+from .grace import C2CTopology, topology
 from .pdh import AdapterGpu, ProcGpu
 
 try:
@@ -162,9 +164,10 @@ PROC_PID_INIT_INO = 0xEFFFFFFC  # the kernel's fixed inode number for the initia
 
 @lru_cache(maxsize=1)
 def in_child_pid_namespace() -> bool | None:
-    """True inside a container with its own PID namespace, where NVML reports host PIDs. False in the host
-    namespace (bare metal, or a container run with --pid=host), where NVML's PIDs are this /proc's PIDs.
-    None when it can't be told."""
+    """True inside a container with its own PID namespace, where NVML may report host PIDs (some drivers
+    report this namespace's PIDs instead; see _nvml_pids_are_local). False in the host namespace (bare
+    metal, or a container run with --pid=host), where NVML's PIDs are this /proc's PIDs. None when it
+    can't be told."""
     try:
         link = os.readlink("/proc/self/ns/pid")  # "pid:[4026531836]"
         return int(link.split("[", 1)[1].rstrip("]")) != PROC_PID_INIT_INO
@@ -226,8 +229,37 @@ def has_cuda(pid: int) -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
+def nvidia_module_flavor() -> str | None:
+    """"open" or "proprietary" from /proc/driver/nvidia/version (readable inside containers), None when unknown.
+
+    Inside a child PID namespace, the open kernel module's NVML has listed this namespace's PIDs and the
+    proprietary module's has listed host PIDs: 15 hosts, drivers 535-620, x86, GB10, GB200 and GB300, with
+    595.91 going both ways depending on the module."""
+    try:
+        with open("/proc/driver/nvidia/version") as f:
+            head = f.readline()
+    except OSError:
+        return None
+    if "Open Kernel Module" in head:
+        return "open"
+    return "proprietary" if "Kernel Module" in head else None
+
+
+def _nvml_pids_are_local(nv_pids: set[int], compute_pids: set[int], holders: set[int], me: int) -> bool:
+    """In a child PID namespace, whether this sample's NVML PIDs are already this namespace's PIDs.
+
+    Only consulted on the open kernel module (see nvidia_module_flavor); an unknown or proprietary flavor
+    keeps the host-PID path. Every NVML PID must be a local process holding an NVIDIA device (not this
+    monitor, which holds the device without a context), and every compute PID must also have libcuda
+    mapped. One PID that fails sends the whole sample down the host-PID path, so a mixed or racing sample
+    never yields a measured local owner."""
+    return (all(p in holders and p != me for p in nv_pids)
+            and all(has_cuda(p) for p in compute_pids))
+
+
 class PidMatcher:
-    """Containers: NVML reports *host* PIDs, which mean nothing in the container's /proc. Both PID
+    """Containers whose driver reports *host* PIDs, which mean nothing in the container's /proc. Both PID
     namespaces number processes in creation order, so the container's local candidates are matched to
     NVML's unresolved PIDs by order. A new NVML PID and a new local candidate appearing together keeps
     a stable pair while both live, but does not prove ownership: a device handle, mapped libcuda, and
@@ -259,11 +291,51 @@ class PidMatcher:
         return out, rest_h[len(rest_l):]
 
 
+_INVALID_ENGINE_REASON = (
+    "NVML per-process utilization counter was outside the supported 0-100% range; "
+    "engine readings are unavailable for this sample."
+)
+_INVALID_TS_ENGINE_REASON = (
+    "NVML per-process utilization sample had an invalid timestamp; "
+    "engine readings are unavailable for this sample."
+)
+
+
 def _value(v) -> int | None:
     # NVML reports NVML_VALUE_NOT_AVAILABLE (unsigned -1) or None when per-process memory is hidden.
-    if v is None or v >= (1 << 63):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        if not math.isfinite(v) or v < 0 or v >= (1 << 63):
+            return None
+    except OverflowError:
         return None
     return int(v)
+
+
+def _util_pct(v) -> float | None:
+    """Per-process NVML utilization (0-100%). Rejects NVML_VALUE_NOT_AVAILABLE (0xFFFFFFFF),
+    non-finite, negative, boolean, or out-of-range values."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        if not math.isfinite(v) or not 0 <= v <= 100:
+            return None
+    except OverflowError:
+        return None
+    return float(v)
+
+
+def _is_not_found(error: Exception) -> bool:
+    """True only for NVML_ERROR_NOT_FOUND, which nvmlDeviceGetProcessUtilization raises when no process ran
+    since the timestamp. pynvml's NVMLError carries the NVML return code in .value."""
+    not_found = getattr(N, "NVML_ERROR_NOT_FOUND", None)
+    return not_found is not None and getattr(error, "value", None) == not_found
+
+
+def _engine_unavailable_reason(error: Exception) -> str:
+    return (f"NVML per-process utilization failed ({type(error).__name__}: {error}); "
+            "engine readings are unavailable for this sample.")
 
 
 class LinuxCounters:
@@ -309,6 +381,24 @@ class LinuxCounters:
         except Exception:
             self._devices = []
 
+    def c2c_topology(self, key: int) -> C2CTopology | None:
+        """Probe once for the selected adapter. Never pair by index or by GPU name."""
+        matches = [h for k, h in self._devices if k == key]
+        if self.wsl or not key or len(matches) != 1:
+            return None
+        h = matches[0]
+        try:
+            if pci_key(_bus_id(h)) != key or N.nvmlDeviceGetC2cModeInfoV(h).isC2cEnabled != 1:
+                return None
+        except Exception:  # Older drivers or bindings without the C2C query.
+            return None
+        try:
+            raw = N.nvmlDeviceGetNumaNodeId(h)
+            node = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+        except Exception:
+            node = None
+        return topology(node)
+
     @staticmethod
     def _processes(fn, h) -> tuple[list, Exception | None]:
         try:
@@ -316,19 +406,32 @@ class LinuxCounters:
         except Exception as error:
             return [], error
 
-    def _utilization(self, key: int, h) -> dict[int, object]:
-        """Latest utilization sample per PID since the previous call."""
+    def _utilization(self, key: int, h) -> tuple[dict[int, object], set[int], Exception | None]:
+        """Latest utilization sample per PID since the previous call, PIDs that only had invalid-timestamp
+        samples, and the error if NVML could not answer.
+
+        NVML_ERROR_NOT_FOUND is the only error that means no process ran since the last sample: that is a
+        measured zero. Any other error leaves the engine load unknown, and the caller must not show it as 0."""
         try:
             samples = N.nvmlDeviceGetProcessUtilization(h, self._last_ts.get(key, 0))
-        except Exception:  # NVML_ERROR_NOT_FOUND when nothing ran since the last sample
-            return {}
+        except Exception as error:
+            return {}, set(), (None if _is_not_found(error) else error)
         latest: dict[int, object] = {}
+        invalid_ts_pids: set[int] = set()
         for s in samples:
-            if s.pid not in latest or s.timeStamp > latest[s.pid].timeStamp:
-                latest[s.pid] = s
+            pid = getattr(s, "pid", None)
+            ts = getattr(s, "timeStamp", None)
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+                continue
+            if isinstance(ts, bool) or not isinstance(ts, int) or ts < 0:
+                invalid_ts_pids.add(pid)
+                continue
+            if pid not in latest or ts > latest[pid].timeStamp:
+                latest[pid] = s
+        invalid_ts_pids -= latest.keys()
         if latest:
             self._last_ts[key] = max(s.timeStamp for s in latest.values())
-        return latest
+        return latest, invalid_ts_pids, None
 
     def sample(self) -> tuple[dict[int, dict[int, ProcGpu]], dict[int, AdapterGpu]]:
         procs: dict[int, dict[int, ProcGpu]] = defaultdict(dict)
@@ -349,7 +452,9 @@ class LinuxCounters:
                 if memory is None:
                     memory = N.nvmlDeviceGetMemoryInfo(h)
                     self.legacy_memory_keys.add(key)
-                adapters[key].dedicated = float(memory.used)
+                used = _value(getattr(memory, "used", None))
+                if used is not None:
+                    adapters[key].dedicated = float(used)
             except Exception:
                 self.legacy_memory_keys.discard(key)
                 pass
@@ -377,13 +482,35 @@ class LinuxCounters:
                 elif g.attributed:
                     # A process in both lists reports the same allocation twice; don't double count.
                     g.dedicated = max(g.dedicated, float(used))
-            for pid, s in self._utilization(key, h).items():
+            utilization, invalid_ts_pids, utilization_error = self._utilization(key, h)
+            if utilization_error is not None:
+                reason = _engine_unavailable_reason(utilization_error)
+                for g in per.values():  # unknown, not 0: same shape as pdh.py for invalid engine counters
+                    g.engines.clear()
+                    g.available.discard("engine")
+                    g.engine_reason = reason
+            for pid in invalid_ts_pids:
+                if pid not in per:
+                    continue
+                g = per[pid]
+                g.engines.clear()
+                g.available.discard("engine")
+                g.engine_reason = _INVALID_TS_ENGINE_REASON
+            for pid, s in utilization.items():
                 if pid not in per:
                     continue  # utilization for a process NVML no longer lists (or another PID namespace)
                 g = per[pid]
-                g.engines["compute" if pid in compute_pids else "3d"] += float(s.smUtil)
-                g.engines["encode"] += float(s.encUtil)
-                g.engines["decode"] += float(s.decUtil)
+                sm = _util_pct(getattr(s, "smUtil", None))
+                enc = _util_pct(getattr(s, "encUtil", None))
+                dec = _util_pct(getattr(s, "decUtil", None))
+                if None in (sm, enc, dec):
+                    g.engines.clear()
+                    g.available.discard("engine")
+                    g.engine_reason = _INVALID_ENGINE_REASON
+                    continue
+                g.engines["compute" if pid in compute_pids else "3d"] += sm
+                g.engines["encode"] += enc
+                g.engines["decode"] += dec
         if not self.wsl:
             self._resolve_namespaces(procs)
         if self.wsl and (self._devices or self._wsl_keys):
@@ -408,17 +535,25 @@ class LinuxCounters:
     def _resolve_namespaces(self, procs: dict[int, dict[int, ProcGpu]]) -> None:
         """Keep measured host counters apart from guessed local owners. In the host PID namespace
         (bare metal, --pid=host) NVML PIDs already are local, including other users' processes. In a
-        child namespace every NVML PID is a host PID, even one that happens to equal a local PID;
+        child namespace they are local only when the whole sample proves it (_nvml_pids_are_local);
+        otherwise every NVML PID is a host PID, even one that happens to equal a local PID, and
         PidMatcher supplies only local display hints, not measured counters."""
         self.host_procs = {}
         nv_pids = {pid for per in procs.values() for pid in per}
+        child = in_child_pid_namespace()
         # A coincidentally existing /proc PID cannot prove ownership if namespace detection failed.
-        unresolved = sorted(nv_pids) if in_child_pid_namespace() is not False else []
+        unresolved = sorted(nv_pids) if child is not False else []
         if not unresolved:
             self._matcher.update([], [])
             return
         holders = nvidia_holders()
         me = os.getpid()
+        # Only the open module has listed container PIDs (measured, see nvidia_module_flavor). On any other
+        # or unknown flavor a local PID that happens to match may be a coincidence, so it is never trusted.
+        if child and nvidia_module_flavor() == "open" and \
+                _nvml_pids_are_local(nv_pids, self._compute_pids, holders, me):
+            self._matcher.update([], [])
+            return
         local = sorted(p for p in holders - (nv_pids - set(unresolved)) if p != me and has_cuda(p))
         compute = [pid for pid in unresolved if pid in self._compute_pids]  # CUDA, so local libcuda users
         matched, _ = self._matcher.update(compute, local)

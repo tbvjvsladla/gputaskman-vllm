@@ -111,19 +111,24 @@ def _pci_parents(entries: list | None) -> dict[int, dict]:
     def visit(entry, pci=None):
         if not isinstance(entry, dict):
             return
-        if entry.get("IOClass") == "IOPCIDevice":
+        # IOPCIDevice nubs carry their class in IOObjectClass (ioreg -a); IOClass is for matched drivers.
+        if entry.get("IOObjectClass") == "IOPCIDevice" or entry.get("IOClass") == "IOPCIDevice":
             pci = entry
         if pci is not None and isinstance(entry.get("PerformanceStatistics"), dict):
             key = _number(entry.get("IORegistryEntryID"))
             if key is not None and key not in ambiguous:
-                if key in parents:
+                found = {k: pci[k] for k in ("model", "VRAM,totalMB", "vram,totalMB", "ATY,memsize") if k in pci}
+                if key in parents and parents[key] != found:  # the same object reached again is not a conflict
                     parents.pop(key)
                     ambiguous.add(key)
                 else:
-                    parents[key] = {k: pci[k] for k in ("model", "VRAM,totalMB", "vram,totalMB", "ATY,memsize")
-                                    if k in pci}
-        for child in entry.get("IORegistryEntryChildren") or []:
-            visit(child, pci)
+                    parents[key] = found
+        children = entry.get("IORegistryEntryChildren")
+        if isinstance(children, dict):  # ioreg -a -t stores each ancestor's child as a single dict
+            visit(children, pci)
+        elif isinstance(children, list):
+            for child in children:
+                visit(child, pci)
 
     for entry in entries or []:
         visit(entry)
@@ -131,7 +136,8 @@ def _pci_parents(entries: list | None) -> dict[int, dict]:
 
 
 def _read_pci_parents() -> dict[int, dict]:
-    return _pci_parents(_ioreg("-l", "-p", "IOService", "-c", "IOPCIDevice"))
+    # -t -d 1 -c IOAccelerator archives only accelerators and their ancestor chains, not every PCI subtree.
+    return _pci_parents(_ioreg("-l", "-p", "IOService", "-t", "-d", "1", "-c", "IOAccelerator"))
 
 
 def _has_amd(entries: list | None) -> bool:
@@ -183,48 +189,80 @@ def parse_accelerator(entries: list | None, parents: dict[int, dict] | None = No
     return None
 
 
-def parse_clients(entries: list | None) -> dict[int, dict[int, int]]:
+def _gpu_ns(raw) -> int | None:
+    """A valid accumulated GPU time, or None when it is malformed (unknown, not 0)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return None
+    return int(raw) if raw >= 0 else None
+
+
+def parse_clients(entries: list | None) -> dict[int, dict[int, int | None]]:
     """{pid: {client id: accumulated GPU ns}}. Rates are taken per client: a closed client takes its
-    accumulated time with it, so per-process sums would drop and hide real work."""
-    out: dict[int, dict[int, int]] = defaultdict(dict)
+    accumulated time with it, so per-process sums would drop and hide real work. A malformed time is
+    None, so that process's GPU activity is unknown for the sample."""
+    out: dict[int, dict[int, int | None]] = defaultdict(dict)
     for i, e in enumerate(entries or []):
+        if not isinstance(e, dict):
+            continue
         m = _CREATOR.match(str(e.get("IOUserClientCreator", "")))
         if not m:
             continue
-        cid = e.get("IORegistryEntryID", -1 - i)
+        raw_cid = e.get("IORegistryEntryID")
+        cid = raw_cid if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) else -1 - i
         usage = e.get("AppUsage")
         if isinstance(usage, list):
-            elapsed = sum(int(u.get("accumulatedGPUTime", 0))
-                          for u in usage if isinstance(u, dict))
+            elapsed = 0
+            for u in usage:
+                if not isinstance(u, dict):
+                    continue
+                ns = _gpu_ns(u.get("accumulatedGPUTime", 0))
+                if ns is None:
+                    elapsed = None
+                    break
+                elapsed += ns
         else:
-            elapsed = int(e.get("accumulatedGPUTime", 0))
+            elapsed = _gpu_ns(e.get("accumulatedGPUTime", 0))
         out[int(m[1])][cid] = elapsed
     return dict(out)
 
 
-def _graphics_categories(process: dict) -> list:
-    return [v for k, v in (process.get("categories") or {}).items() if str(k).endswith("(graphics)")]
-
-
-def graphics_bytes(process: dict) -> int:
-    """footprint JSON: dirty bytes of the categories macOS charges to graphics."""
-    return int(sum(v.get("dirty", 0) for v in _graphics_categories(process) if isinstance(v, dict)))
-
-
-def graphics_swapped(process: dict) -> int | None:
-    """Swapped bytes of those same categories. None if one omits ``swapped``; no categories is a measured 0."""
-    categories = _graphics_categories(process)
+def _graphics_metric(process: dict, field: str) -> int | None:
+    if not isinstance(process, dict):
+        return None
+    raw_categories = process.get("categories")
+    if raw_categories is None:
+        return 0
+    if not isinstance(raw_categories, dict):
+        return None
+    categories = [v for k, v in raw_categories.items() if str(k).endswith("(graphics)")]
     if not categories:
         return 0
     total = 0
     for category in categories:
-        if not isinstance(category, dict) or "swapped" not in category:
+        if not isinstance(category, dict) or field not in category:
             return None
-        swapped = category["swapped"]
-        if isinstance(swapped, bool) or not isinstance(swapped, (int, float)) or not math.isfinite(swapped) or swapped < 0:
+        value = category[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < (1 << 64):
             return None  # not a byte count: unknown, not a partial sum
-        total += int(swapped)
+        total += int(value)
+        if not 0 <= total < (1 << 64):
+            return None
     return total
+
+
+def graphics_bytes(process: dict) -> int | None:
+    """footprint JSON: dirty bytes of the categories macOS charges to graphics.
+
+    None if any graphics category omits ``dirty`` or carries a non-byte value; no categories is a measured 0.
+    """
+    return _graphics_metric(process, "dirty")
+
+
+def graphics_swapped(process: dict) -> int | None:
+    """Swapped bytes of those same categories. None if one omits ``swapped``; no categories is a measured 0."""
+    return _graphics_metric(process, "swapped")
 
 
 def physical_memory() -> int:
@@ -252,8 +290,25 @@ def enumerate_adapters() -> list[Adapter]:
             for key, dev in _devices(entries, parents).items() if has_id or dev.vendor_id == VENDOR_APPLE]
 
 
+def _accelerators(entries: list | None) -> list[dict]:
+    """ioreg prints an object once per path to it, so an accelerator with two registry parents appears
+    twice under one ID. A kernel registry ID names one object: the same ID with the same IOClass is that
+    object again; the same ID with a different IOClass stays ambiguous."""
+    out, seen = [], set()
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        key = _number(e.get("IORegistryEntryID"))
+        if key is not None:
+            if (key, e.get("IOClass")) in seen:
+                continue
+            seen.add((key, e.get("IOClass")))
+        out.append(e)
+    return out
+
+
 def _devices(entries: list | None, parents: dict[int, dict] | None = None) -> dict[int, DeviceStats]:
-    candidates = [e for e in entries or [] if isinstance(e, dict)]
+    candidates = _accelerators(entries)
     ids = [_number(e.get("IORegistryEntryID")) for e in candidates]
     devices = {}
     for entry, key in zip(candidates, ids):
@@ -318,13 +373,15 @@ class FootprintPoller:
     def set_targets(self, targets: list[tuple[int, object, bool]]) -> None:
         """[(pid, identity, busy)], busiest first. Anything else, or a PID whose identity changed, is forgotten."""
         with self._lock:
+            prev_targets = self._targets
             self._targets = {pid: (ident, busy) for pid, ident, busy in targets}
             for store in (self._sizes, self._due, self._fails, self._retry):
                 for pid in list(store):
                     if pid not in self._targets:
                         del store[pid]
             for pid, (ident, _) in self._targets.items():
-                if pid in self._sizes and self._sizes[pid][0] != ident:  # reused PID
+                prev_ident = self._sizes[pid][0] if pid in self._sizes else (prev_targets[pid][0] if pid in prev_targets else ident)
+                if prev_ident != ident:  # reused PID
                     for store in (self._sizes, self._due, self._fails, self._retry):
                         store.pop(pid, None)
         self._wake.set()
@@ -344,9 +401,15 @@ class FootprintPoller:
                     data = json.load(f)
             except (OSError, subprocess.SubprocessError, ValueError):
                 return None
-        for p in data.get("processes") or []:
-            if p.get("pid") == pid:
-                return graphics_bytes(p), graphics_swapped(p)
+        if not isinstance(data, dict):
+            return None
+        processes = data.get("processes")
+        if not isinstance(processes, list):
+            return None
+        for p in processes:
+            if isinstance(p, dict) and p.get("pid") == pid:
+                dirty = graphics_bytes(p)
+                return None if dirty is None else (dirty, graphics_swapped(p))
         return None
 
     def poll_once(self) -> None:
@@ -455,7 +518,7 @@ class MacCounters:
         adapters: dict[int, AdapterGpu] = defaultdict(AdapterGpu)
         if self._pci_parents is None and _has_amd(accel):
             self._pci_parents = _read_pci_parents()
-        candidates = [e for e in accel or [] if isinstance(e, dict)]
+        candidates = _accelerators(accel)
         if len(candidates) > 1:
             self._multiple = True
         devices = _devices(accel, self._pci_parents)
@@ -526,10 +589,13 @@ class MacCounters:
                 self._names.pop(pid, None)
             else:
                 prev_times = prev[1]
-            if ident is not None:
+            malformed = any(ns is None for ns in times.values())
+            if ident is not None and malformed:
+                self._unknown_identity.add(pid)  # no baseline: the next valid sample starts a new one
+            elif ident is not None:
                 current[pid] = (ident, times)
                 self._unknown_identity.discard(pid)
-            pct = None if ident is None or was_unknown else 0.0
+            pct = None if ident is None or was_unknown or malformed else 0.0
             if pct is not None and elapsed and elapsed > 0:
                 # A client that appeared since the last sample did all of its work in this interval.
                 busy_ns = sum(max(ns - prev_times.get(cid, 0), 0) for cid, ns in times.items())
@@ -632,7 +698,10 @@ def memory_maps(pid: int, max_regions: int = 200_000) -> list[MappedFile]:
             files[path] = files.get(path, 0) + info.pages_resident * page
         if info.size == 0:
             break
-        addr = info.address + info.size
+        next_addr = info.address + info.size
+        if next_addr >= (1 << 64) or next_addr <= addr:
+            break
+        addr = next_addr
     if n == 0:
         raise PermissionError(f"cannot read the address space of pid {pid}")
     return [MappedFile(p, rss) for p, rss in files.items()]

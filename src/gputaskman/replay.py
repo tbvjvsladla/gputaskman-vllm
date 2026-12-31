@@ -23,10 +23,11 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import DataTable, Footer, Static
 
+from . import diff
 from .dxgi import VENDORS
 from .llm import gb
 from .nvml import format_metric
-from .report import DRM_NOTES, INFERRED_NOTE, ORDER_NOTE, vram_mark
+from .report import DRM_NOTES, INFERRED_NOTE, MAPPED_NOTE, ORDER_NOTE, vram_mark
 from .summary import METRICS, split_runs
 
 SPEEDS = (0.5, 1.0, 2.0, 4.0)
@@ -129,8 +130,9 @@ class Playback:
         self._mark_speed = 1.0
         if timed:
             previous = None
-            for value in self.taken:
-                if value is None or (previous is not None and value <= previous):
+            for raw in self.taken:
+                value = _number(raw)
+                if value is None or (previous is not None and (value <= previous or not math.isfinite(value - previous))):
                     raise ValueError("recorded timing needs strictly increasing timestamps")
                 previous = value
 
@@ -253,6 +255,61 @@ class Playback:
             self.playing = False
 
 
+class BaselineComparison:
+    def __init__(self, recording: Recording, playback: Playback) -> None:
+        self.recording = recording
+        self.playback = playback
+        self.index: int | None = None
+        self.active = False
+        self._baseline: dict | None = None
+        self._cached_index: int | None = None
+        self._cached: dict | None = None
+
+    def pin(self) -> None:
+        self.index = self.playback.index
+        self._baseline = None
+        self._cached_index = None
+        self._cached = None
+
+    def clear(self) -> None:
+        self.index = None
+        self.active = False
+        self._baseline = None
+        self._cached_index = None
+        self._cached = None
+
+    def compare(self, current: dict | None = None) -> dict | None:
+        if self.index is None:
+            return None
+        if self._cached is not None and self._cached_index == self.playback.index:
+            return self._cached
+        try:
+            before = self._baseline if self._baseline is not None else self.recording.snapshot(self.index)
+            if current is None:
+                current = before if self.index == self.playback.index else self.recording.snapshot(self.playback.index)
+            for index, snapshot in ((self.index, before), (self.playback.index, current)):
+                if not isinstance(snapshot, dict) or not isinstance(snapshot.get("processes"), list):
+                    raise ValueError(f"snapshot {index + 1} is not a gputaskman --json snapshot")
+        except (OSError, ValueError, RecursionError):
+            self._read_failed = True
+            raise
+        self._baseline = before
+        result = diff.diff(before, current)
+        result["processes"].sort(key=_absolute_measured_change)
+        self._cached_index = self.playback.index
+        self._cached = result
+        return result
+
+
+def _absolute_measured_change(process: dict) -> tuple[bool, float]:
+    """Largest first. A process listed in only one frame ranks by its measured bytes there, so a server that
+    restarted under a new PID stays near the top; its change still shows N/A."""
+    vram = process["measured"]["vram_bytes"]
+    size = (vram["delta"] if vram["delta"] is not None else vram["after"] if process["match"] == "new"
+            else vram["before"] if process["match"] == "gone" else None)
+    return (True, 0) if size is None else (False, -abs(size))
+
+
 def load_recording(path: str) -> Recording:
     """Open a JSON Lines recording. Raise RecordingError when there is nothing to play.
 
@@ -314,7 +371,7 @@ def peak_memory_index(snapshots: list[dict], index: int) -> int | None:
 
 
 def describe(recording: Recording, playback: Playback, snapshot: dict, *, width: int = 40,
-             notice: str = "") -> str:
+             notice: str = "", baseline: int | None = None) -> str:
     """The status block for one snapshot. File strings are included as plain text."""
     lines = [
         "GPU Session Replay",
@@ -323,6 +380,8 @@ def describe(recording: Recording, playback: Playback, snapshot: dict, *, width:
         f"Snapshot: {playback.index + 1:,} / {playback.count:,}",
         f"Status: {_status(playback)}",
     ]
+    if baseline is not None:
+        lines.append(f"Baseline: {baseline + 1:,}")
     if notice:
         lines.append("Notice: " + _plain(notice))
     lines += [
@@ -350,15 +409,87 @@ def describe(recording: Recording, playback: Playback, snapshot: dict, *, width:
     lines.append(_utilisation_line(snapshot))
     lines.append(_temperature_line(snapshot))
     lines.append(_power_line(snapshot))
+    c2c = _c2c_line(snapshot)
+    if c2c:
+        lines.append(c2c)
     system = _system_line(snapshot)
     if system:
         lines.append(system)
     for note in _notes(snapshot):
         lines.append(_plain(note))
     lines.append("")
-    lines.append("Space: Play/Pause | ←/→: Step | Home/End: Ends | p: Peak GPU memory | "
-                 "+/-: Speed | r: Restart | q: Quit")
+    lines.append(_SHORTCUTS[0])  # the baseline keys sit in #comparison-shortcuts, always visible
     return "\n".join(lines)
+
+
+_SHORTCUTS = (
+    "Space: Play/Pause | ←/→: Step | Home/End: Ends | p: Peak GPU memory | "
+    "+/-: Speed | r: Restart | q: Quit",
+    "b: Pin baseline | d: Compare | c: Clear baseline",
+)
+_NORMAL_COLUMNS = ("PID", "Process", "Kind", "VRAM", "Shared", "Paged", "GPU%", "Note")
+_COMPARISON_COLUMNS = ("Process", "PID", "Match", "Baseline VRAM", "Current VRAM", "Change")
+
+
+_COLLECTION_NOTES = ("counter_status", "memory_note", "host_status", "process_status", "wsl_split")
+
+
+def describe_comparison(recording: Recording, playback: Playback, baseline: int, result: dict | None,
+                        *, notice: str = "", error: str = "", before: dict | None = None,
+                        current: dict | None = None) -> str:
+    lines = [
+        "GPU Session Replay: Comparison",
+        f"Baseline: {baseline + 1:,}   Recorded: {_taken_text(recording.taken[baseline])}",
+        f"Current: {playback.index + 1:,}   Recorded: {_taken_text(recording.taken[playback.index])}",
+        f"Status: {_status(playback)}   Speed: {playback.speed:.1f}x",
+    ]
+    if notice:
+        lines.append("Notice: " + _plain(notice))
+    if error:
+        lines.extend(["", f"Cannot compare snapshots {baseline + 1:,} and {playback.index + 1:,}: {_plain(error)}"])
+    elif result is not None:
+        lines.extend(["", "Change = current minus baseline."])
+        for key, label in (("vram_used", "Device VRAM (measured)"),
+                           ("unattributed", "Unattributed (measured)")):
+            value = result["device"][key]
+            lines.append(f"{label}: {diff._gb(value['before'])} -> {diff._gb(value['after'])}   "
+                         f"{diff._signed(value['delta'])}")
+        if result.get("adapter_note"):
+            lines.append("Warning: " + _plain(result["adapter_note"]))
+        if before is not None and current is not None:
+            for label, snapshot in ((f"Baseline {baseline + 1:,}", before),
+                                    (f"Current {playback.index + 1:,}", current)):
+                for key in _COLLECTION_NOTES:
+                    value = snapshot.get(key)
+                    if isinstance(value, str) and value:
+                        lines.append(f"{label}: {_plain(value)}")
+        elif result.get("memory_note"):
+            lines.append(_plain(result["memory_note"]))
+    lines.extend(["", _SHORTCUTS[0]])
+    return "\n".join(lines)
+
+
+def comparison_rows(result: dict) -> list[tuple[str, str, str, str, str, str]]:
+    rows = []
+    for process in result["processes"]:
+        value = process["measured"]["vram_bytes"]
+        match = process["match"]
+        before = "not listed" if match == "new" else diff._gb(value["before"])
+        after = "not listed" if match == "gone" else diff._gb(value["after"])
+        delta = value["delta"]
+        if match in ("new", "gone"):
+            delta = None
+        elif delta is None:
+            match += "; unavailable"
+        rows.append((
+            _plain(process["name"]) or "?",
+            _plain(diff._pid(process)),
+            match,
+            before,
+            after,
+            diff._signed(delta),
+        ))
+    return rows
 
 
 def _paged(snapshot: dict, proc: dict) -> str:
@@ -373,7 +504,7 @@ def process_rows(snapshot: dict) -> tuple[list[tuple[str, str, str, str, str, st
     """Table cells for the recorded processes, in the order the snapshot stored them.
 
     Returns the rows and any notes about rows that were not objects. VRAM is the recorded measured
-    bytes, or the inferred bytes with ``*`` / ``?``. A missing counter stays ``n/a``."""
+    bytes, or the inferred bytes with ``*`` / ``?``, or a ``~`` mapped-memory estimate. A missing counter stays ``n/a``."""
     procs = snapshot.get("processes")
     if not isinstance(procs, list):
         return [], ["processes is missing; none are shown"]
@@ -391,7 +522,7 @@ def process_rows(snapshot: dict) -> tuple[list[tuple[str, str, str, str, str, st
             _shared(snapshot, proc),
             _paged(snapshot, proc),
             _pct(proc.get("gpu_pct")),
-            _note(proc),
+            _note(proc, snapshot),
         ))
     notes = [f"{bad} process row(s) were not objects and are not shown"] if bad else []
     return rows, notes
@@ -405,6 +536,7 @@ class ReplayApp(App):
     Screen { layout: vertical; }
     #replay { height: auto; max-height: 70%; overflow-y: auto; border: round $accent; padding: 0 1; }
     #procs { height: 1fr; min-height: 4; }
+    #comparison-shortcuts { height: auto; padding: 0 1; }
     """
     BINDINGS = [
         Binding("space", "play_pause", "Play/Pause", priority=True),
@@ -413,6 +545,9 @@ class ReplayApp(App):
         Binding("home", "first", "First", priority=True),
         Binding("end", "last", "Last", priority=True),
         Binding("p", "peak_memory", "Peak GPU memory", priority=True),
+        Binding("b", "pin_baseline", "Pin baseline", priority=True),
+        Binding("d", "toggle_comparison", "Compare", priority=True),
+        Binding("c", "clear_baseline", "Clear baseline", priority=True),
         Binding("plus,+", "faster", "Faster", priority=True),
         Binding("minus,-", "slower", "Slower", priority=True),
         Binding("r", "restart", "Restart", priority=True),
@@ -423,6 +558,8 @@ class ReplayApp(App):
         super().__init__()
         self.recording = recording
         self.playback = Playback(recording.count, recording.taken, timed=recording.timed)
+        self.baseline = BaselineComparison(recording, self.playback)
+        self._table_columns = _NORMAL_COLUMNS
         self._timer = None
         self._armed = 0
         self._mounted = False
@@ -434,11 +571,12 @@ class ReplayApp(App):
         yield Static(id="replay", markup=False)
         table = DataTable(id="procs", cursor_type="row", zebra_stripes=True)
         yield table
+        yield Static(_SHORTCUTS[1], id="comparison-shortcuts", markup=False)
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one("#procs", DataTable)
-        for name in ("PID", "Process", "Kind", "VRAM", "Shared", "Paged", "GPU%", "Note"):
+        for name in _NORMAL_COLUMNS:
             table.add_column(name, key=name)
         panel = self.query_one("#replay", Static)
         panel.border_title = "GPU Session Replay"
@@ -454,33 +592,66 @@ class ReplayApp(App):
     def on_unmount(self) -> None:
         self._cancel_timer()
 
-    def refresh_view(self) -> None:
+    def refresh_view(self, *, rearm: bool = True) -> None:
         if not self.is_running or self._drawing:
             return
         self._drawing = True
         try:
-            self._refresh_view()
+            self._refresh_view(rearm=rearm)
         finally:
             self._drawing = False
 
-    def _refresh_view(self) -> None:
+    def _refresh_comparison(self, *, rearm: bool = True) -> None:
+        baseline = self.baseline.index
+        if baseline is None:
+            return
+        self.baseline._read_failed = False
+        try:
+            try:
+                snapshot = self.recording.snapshot(self.playback.index)
+            except (OSError, ValueError, RecursionError):
+                self.baseline._read_failed = True
+                raise
+            result = self.baseline.compare(current=snapshot)
+            rows = comparison_rows(result)
+            text = describe_comparison(self.recording, self.playback, baseline, result, notice=self._notice,
+                                       before=self.baseline._baseline, current=snapshot)
+        except (OSError, ValueError, RecursionError) as error:
+            if self.baseline._read_failed and rearm:
+                self.playback.playing = False
+            rows = []
+            text = describe_comparison(self.recording, self.playback, baseline, None, notice=self._notice,
+                                       error=str(error) or type(error).__name__)
+        self.query_one("#replay", Static).update(text)
+        self._fill_table(rows, columns=_COMPARISON_COLUMNS)
+
+    def _refresh_view(self, *, rearm: bool = True) -> None:
+        if self.baseline.active:
+            self._refresh_comparison(rearm=rearm)
+            if rearm:
+                self._arm()
+            return
         try:
             snapshot = self.recording.snapshot(self.playback.index)
             width = 40
             if self.size.width:
                 width = max(10, min(40, self.size.width - 4))
-            text = describe(self.recording, self.playback, snapshot, width=width, notice=self._notice)
+            text = describe(self.recording, self.playback, snapshot, width=width, notice=self._notice,
+                            baseline=self.baseline.index)
             rows = process_rows(snapshot)[0]
         except Exception as error:  # one unreadable or unrenderable snapshot must not end the replay
-            self.playback.playing = False
+            if rearm:
+                self.playback.playing = False
             self.query_one("#replay", Static).update(
                 f"Cannot show snapshot {self.playback.index + 1}: {_plain(str(error)) or type(error).__name__}")
             self._fill_table([])
-            self._arm()
+            if rearm:
+                self._arm()
             return
         self.query_one("#replay", Static).update(text)
         self._fill_table(rows)
-        self._arm()
+        if rearm:
+            self._arm()
 
     def _move(self, move) -> None:
         self._notice = ""
@@ -511,10 +682,36 @@ class ReplayApp(App):
     def action_restart(self) -> None:
         self._move(self.playback.restart)
 
+    def _comparison_control(self, change) -> None:
+        self._notice = ""
+        change()
+        self.refresh_view(rearm=False)
+
+    def action_pin_baseline(self) -> None:
+        self._comparison_control(self.baseline.pin)
+
+    def action_toggle_comparison(self) -> None:
+        if self.baseline.index is None:
+            self._notice = "Press b to pin a baseline first"
+            self.refresh_view(rearm=False)
+            return
+        self.baseline.active = not self.baseline.active
+        self._notice = ""
+        self.refresh_view(rearm=False)
+
+    def action_clear_baseline(self) -> None:
+        self._comparison_control(self.baseline.clear)
+
     def action_peak_memory(self) -> None:
         target = peak_memory_index(self.recording.frames, self.playback.index)
         if target is None:
-            untimed = _number(self.recording.frames[self.playback.index].get("taken")) is None
+            idx = self.playback.index
+            if 0 <= idx < len(self.recording.frames):
+                untimed = _number(self.recording.frames[idx].get("taken")) is None
+            elif 0 <= idx < len(self.recording.taken):
+                untimed = _number(self.recording.taken[idx]) is None
+            else:
+                untimed = True
             self._notice = _NO_TIME if untimed else _NO_PEAK
             self.refresh_view()
             return
@@ -549,9 +746,15 @@ class ReplayApp(App):
         if timer is not None:
             timer.stop()
 
-    def _fill_table(self, rows: list[tuple[str, str, str, str, str, str, str]]) -> None:
+    def _fill_table(self, rows, *, columns: tuple[str, ...] = _NORMAL_COLUMNS) -> None:
         table = self.query_one("#procs", DataTable)
-        table.clear()
+        if columns != self._table_columns:
+            table.clear(columns=True)
+            for name in columns:
+                table.add_column(name, key=name)
+            self._table_columns = columns
+        else:
+            table.clear()
         for index, row in enumerate(rows):
             table.add_row(*(self._cell(value) for value in row), key=str(index))
 
@@ -720,11 +923,14 @@ def _warnings(problems: list[tuple[int, str]], last_nonblank: int) -> list[str]:
 
 
 def _timed(taken: list[float | None]) -> bool:
-    if len(taken) < 2 or taken[0] is None:
+    if len(taken) < 2:
         return False
-    previous = taken[0]
-    for value in taken[1:]:
-        if value is None or value <= previous:
+    previous = _number(taken[0])
+    if previous is None:
+        return False
+    for raw in taken[1:]:
+        value = _number(raw)
+        if value is None or value <= previous or not math.isfinite(value - previous):
             return False
         previous = value
     return True
@@ -824,10 +1030,12 @@ def _gpu_heading(snapshot: dict) -> str:
     if isinstance(luid, int) and not isinstance(luid, bool):
         parts.append(f"LUID 0x{luid & 0xffffffffffffffff:016x}")
     pci = device.get("pci_bus") if isinstance(device.get("pci_bus"), str) else ""
-    if not pci and isinstance(adapter.get("pci_address"), list) and len(adapter["pci_address"]) == 3:
-        bus, dev, function = adapter["pci_address"]
-        if all(isinstance(part, int) and not isinstance(part, bool) for part in (bus, dev, function)):
-            pci = f"{bus:02x}:{dev:02x}.{function:x}"
+    if not pci:
+        identity = diff.adapter_identity(snapshot)
+        if "pci" in identity:
+            bus, dev, function = identity["pci"]
+            domain = identity.get("pci_domain")
+            pci = (f"{domain:08x}:" if domain else "") + f"{bus:02x}:{dev:02x}.{function:x}"
     if pci:
         parts.append("PCI " + _plain(pci))
     if isinstance(snapshot.get("driver"), str) and snapshot["driver"]:
@@ -894,6 +1102,62 @@ def _metric(value, spec: str = "", unit: str = "") -> str:
     return format_metric(number, spec, unit) if number is not None else "N/A"
 
 
+def _numa_bytes(value) -> str:
+    number = _number(value)
+    if number is None or number < 0:
+        return "n/a"
+    return "<1 MB" if 0 < number < 1 << 20 else gb(number)
+
+
+def _numa_nodes(nodes) -> str:
+    parsed = diff.recorded_nodes(nodes)
+    return ", ".join(f"N{node} {_numa_bytes(parsed[node])}" for node in sorted(parsed)) or "n/a"
+
+
+def _c2c_line(snapshot: dict) -> str:
+    c2c = snapshot.get("c2c")
+    if c2c is None:
+        return ""
+    if not isinstance(c2c, dict):
+        return "C2C: n/a"
+    hbm_node = c2c.get("hbm_node")
+    valid_node = isinstance(hbm_node, int) and not isinstance(hbm_node, bool) and hbm_node >= 0
+    status = c2c.get("hbm_status")
+    hbm = (f"HBM on NUMA node N{hbm_node}" if valid_node else
+           "HBM not visible as a NUMA node" if status == "not_exposed" else "HBM NUMA node unknown")
+    reason = _plain(c2c.get("reason"))
+    suffix = f" ({reason})" if reason else ""
+    return f"C2C: CPU capacity {_numa_nodes(c2c.get('cpu_total_bytes'))}   {hbm}{suffix}"
+
+
+def _c2c_note(snapshot: dict) -> str:
+    c2c = snapshot.get("c2c")
+    if not isinstance(c2c, dict):
+        return ""
+    note = "GPU-reachable CPU RAM includes ordinary process memory. /proc/PID/numa_maps cannot show GPU access."
+    if c2c.get("hbm_status") == "online":
+        note += " Mapped HBM may overlap NVML VRAM."
+    return note
+
+
+def _proc_numa(snapshot: dict | None, proc: dict) -> str:
+    c2c = snapshot.get("c2c") if isinstance(snapshot, dict) else None
+    numa = proc.get("numa")
+    if not isinstance(c2c, dict) or proc.get("host") or not isinstance(numa, dict):
+        return ""
+    text = f"NUMA CPU RAM {_numa_nodes(numa.get('cpu_bytes'))}"
+    if c2c.get("hbm_status") == "online":
+        text += f", mapped HBM {_numa_bytes(numa.get('hbm_bytes'))}"
+    reason = _plain(numa.get("reason"))
+    if reason:
+        text += f" ({reason})"
+    taken = _number(snapshot.get("taken")) if isinstance(snapshot, dict) else None
+    sampled = _number(numa.get("sampled_at"))
+    if taken is not None and sampled is not None and taken > sampled:
+        text += f" (cached {taken - sampled:.1f}s ago)"
+    return text
+
+
 def _system_line(snapshot: dict) -> str:
     system = snapshot.get("system")
     if system is None:
@@ -914,8 +1178,13 @@ def _system_line(snapshot: dict) -> str:
 def _notes(snapshot: dict) -> list[str]:
     procs = snapshot.get("processes") if isinstance(snapshot.get("processes"), list) else []
     notes = []
+    if c2c_note := _c2c_note(snapshot):
+        notes.append(c2c_note)
     if any(isinstance(proc, dict) and proc.get("vram_inferred_by") == "consistent" for proc in procs):
         notes.append(INFERRED_NOTE)
+    if any(isinstance(proc, dict) and _shown_vram(proc) is None
+           and _number(proc.get("vram_mapped_estimate_bytes")) is not None for proc in procs):
+        notes.append(MAPPED_NOTE)
     if any(isinstance(proc, dict) and proc.get("vram_inferred_by") == "order" for proc in procs):
         notes.append(ORDER_NOTE)
     seen = set()
@@ -927,7 +1196,7 @@ def _notes(snapshot: dict) -> list[str]:
         if text and text not in seen:
             seen.add(text)
             notes.append(text)
-    for key in ("counter_status", "memory_note", "host_status", "process_status", "wsl_split"):
+    for key in _COLLECTION_NOTES:
         value = snapshot.get(key)
         if isinstance(value, str) and value:
             notes.append(value)
@@ -943,7 +1212,12 @@ def _notes(snapshot: dict) -> list[str]:
 def _pid(proc: dict) -> str:
     host = proc.get("host")
     pid = proc.get("pid")
-    label = "?" if pid is None else str(pid)
+    if isinstance(pid, int) and not isinstance(pid, bool):
+        label = str(pid)
+    elif isinstance(pid, str):
+        label = _plain(pid) or "?"
+    else:
+        label = "?"
     if host == "windows":
         return f"W:{label}"
     if host in ("outside", "nvml"):
@@ -958,9 +1232,13 @@ def _shown_vram(proc: dict) -> float | None:
 
 
 def _vram(proc: dict) -> str:
-    """Measured bytes, or an inferred size. ``*`` and ``?`` are only the marks the snapshot recorded."""
+    """Measured bytes, or an inferred size. ``*`` and ``?`` are only the marks the snapshot recorded.
+    ``~`` before a recorded mapped-memory estimate (Asahi), which is never sorted on or summed."""
     value = _shown_vram(proc)
-    return "n/a" if value is None else gb(value) + vram_mark(proc.get("vram_inferred_by"))
+    if value is None:
+        estimate = _number(proc.get("vram_mapped_estimate_bytes"))
+        return "n/a" if estimate is None else "~" + gb(estimate)
+    return gb(value) + vram_mark(proc.get("vram_inferred_by"))
 
 
 def _shared(snapshot: dict, proc: dict) -> str:
@@ -983,7 +1261,7 @@ def _pct(value) -> str:
     return f"{number:.1f}"
 
 
-def _note(proc: dict) -> str:
+def _note(proc: dict, snapshot: dict | None = None) -> str:
     parts = []
     fallback = []
     for key, label in (("wddm_dedicated_usage_bytes", "Dedicated Usage"),
@@ -999,6 +1277,9 @@ def _note(proc: dict) -> str:
     reason = proc.get("vram_unattributed_reason")
     if isinstance(reason, str) and reason:
         parts.append(_plain(reason))
+    numa = _proc_numa(snapshot, proc)
+    if numa:
+        parts.append(numa)
     label = _model_label(proc)
     if label:
         parts.append(label)
@@ -1007,18 +1288,32 @@ def _note(proc: dict) -> str:
 
 def _model_label(proc: dict) -> str:
     llm = proc.get("llm") if isinstance(proc.get("llm"), dict) else None
-    if llm and isinstance(llm.get("models"), list):
-        labels = []
-        for model in llm["models"]:
+    listed = llm.get("models") if isinstance(llm, dict) else None
+    shown = []
+    if isinstance(listed, list) and listed:
+        for model in listed:
             if not isinstance(model, dict):
                 continue
             name = model.get("label") or model.get("name")
             if isinstance(name, str) and name:
-                labels.append(_plain(name))
-        return ", ".join(labels)
+                shown.append(_plain(name))
+    else:
+        shown.extend(_file_labels(proc))
+    for key in ("mlx_model", "torch_model"):
+        extra = proc.get(key)
+        if not isinstance(extra, str) or not extra:
+            continue
+        extra = _plain(extra)
+        label = f"{extra} (launch arg)"
+        if extra and extra not in shown and label not in shown:
+            shown.append(label)
+    return ", ".join(shown)
+
+
+def _file_labels(proc: dict) -> list[str]:
     files = proc.get("model_files") if isinstance(proc.get("model_files"), list) else []
     shown = []
-    for model in files[:2]:
+    for model in files:
         if not isinstance(model, dict):
             continue
         sources = model.get("sources") if isinstance(model.get("sources"), list) else []
@@ -1026,11 +1321,16 @@ def _model_label(proc: dict) -> str:
         if not name and isinstance(model.get("path"), str):
             name = os.path.basename(model["path"])
         name = _plain(name)
-        if not name:
+        if not name or name in shown:
             continue
         confirmed = any(source in ("api", "mapped", "cmdline") for source in sources)
         if "path-arg" in sources and not confirmed:
-            shown.append(f"path-arg (unproven): {name}")
+            label = f"path-arg (unproven): {name}"
         else:
-            shown.append(name)
-    return ", ".join(shown)
+            label = name
+        if label in shown:
+            continue
+        shown.append(label)
+        if len(shown) == 2:
+            break
+    return shown

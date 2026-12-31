@@ -22,9 +22,13 @@ STARDESK = "StarDesk Virtual Display Adapter"
 
 class IdentityApiTests(unittest.TestCase):
     def setUp(self):
-        self.user, self.setup = Mock(), Mock()
+        dxgi._arrival_cache.clear()
+        self.addCleanup(dxgi._arrival_cache.clear)
+        self.user, self.setup, self.gdi = Mock(), Mock(), Mock()
         self.user.DisplayConfigGetDeviceInfo.side_effect = self.get_name
         self.setup.SetupDiCreateDeviceInfoList.return_value = 123
+        self.setup.SetupDiGetClassDevsW.return_value = 456
+        self.setup.SetupDiEnumDeviceInterfaces.return_value = False
         self.setup.SetupDiOpenDeviceInterfaceW.return_value = True
         self.setup.SetupDiGetDeviceInterfaceDetailW.return_value = True
         self.setup.SetupDiGetDeviceInstanceIdW.side_effect = self.get_instance
@@ -37,7 +41,7 @@ class IdentityApiTests(unittest.TestCase):
         self.addCleanup(self.last_error.stop)
 
     def load(self, name, **kwargs):
-        return {"user32": self.user, "setupapi": self.setup}[name]
+        return {"user32": self.user, "setupapi": self.setup, "gdi32": self.gdi}[name]
 
     def get_name(self, header):
         request = ctypes.cast(header, ctypes.POINTER(dxgi._AdapterName)).contents
@@ -130,11 +134,190 @@ class IdentityApiTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows ABI")
     def test_windows_structure_sizes(self):
+        self.assertEqual(ctypes.sizeof(dxgi._AdapterInfo), 20)
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(dxgi._EnumAdapters3), 24)
+            self.assertEqual(dxgi._EnumAdapters3.adapters.offset, 16)
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInfoHeader), 20)
         self.assertEqual(ctypes.sizeof(dxgi._AdapterName), 276)
+        self.assertEqual(ctypes.sizeof(dxgi._OpenAdapterFromDeviceName),
+                         24 if ctypes.sizeof(ctypes.c_void_p) == 8 else 16)
         size = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInterface), size)
         self.assertEqual(ctypes.sizeof(dxgi._DeviceInfo), size)
+
+    def _configure_arrival_fallback(self, entries):
+        closed_handles = []
+        self.user.DisplayConfigGetDeviceInfo.side_effect = self._empty_displayconfig_path
+
+        def enum_iface(devices, dev_info, guid, index, iface):
+            return index < len(entries)
+
+        def get_detail(devices, iface, detail, size, required, info):
+            idx = self._enum_index
+            path, _, _, _ = entries[idx]
+            encoded = (path + "\0").encode("utf-16-le")
+            ctypes.memmove(ctypes.addressof(detail) + 4, encoded, len(encoded))
+            info._obj.instance = idx + 10
+            return True
+
+        def open_by_name(ptr):
+            req = ptr._obj
+            for idx, (path, status, luid, handle) in enumerate(entries):
+                if req.device_name == path:
+                    if status == 0:
+                        req.handle = handle
+                        req.luid = dxgi._LUID(luid & 0xffffffff, ctypes.c_int32(luid >> 32).value)
+                    return status
+            return 1
+
+        def close_handle(ptr):
+            closed_handles.append(ptr._obj.value)
+            return 0
+
+        self._enum_index = 0
+
+        def enum_tracked(devices, dev_info, guid, index, iface):
+            if index < len(entries):
+                self._enum_index = index
+                return True
+            return False
+
+        self.setup.SetupDiEnumDeviceInterfaces.side_effect = enum_tracked
+        self.setup.SetupDiGetDeviceInterfaceDetailW.side_effect = get_detail
+        self.gdi.D3DKMTOpenAdapterFromDeviceName.side_effect = open_by_name
+        self.gdi.D3DKMTCloseAdapter.side_effect = close_handle
+        return closed_handles
+
+    def _empty_displayconfig_path(self, header):
+        request = ctypes.cast(header, ctypes.POINTER(dxgi._AdapterName)).contents
+        request.path = ""
+        return 0
+
+    def test_display_arrival_fallback_resolves_render_only_luid(self):
+        target_luid = 0xfedcba9800020452
+        entries = [
+            (r"\\?\pci#other#{1ca05180}", 0, 0x1111, 701),
+            (r"\\?\pci#dgpu#{1ca05180}", 0, target_luid, 702),
+        ]
+        closed = self._configure_arrival_fallback(entries)
+        dgpu_inst = r"PCI\VEN_10DE&DEV_1FB9&SUBSYS_097D1028\4&123456"
+        self.setup.SetupDiGetDeviceInstanceIdW.side_effect = (
+            lambda handle, info, buf, length, req: setattr(buf, "value", dgpu_inst) or True
+        )
+        self.assertEqual(dxgi.adapter_identity(target_luid), (dgpu_inst, STARDESK))
+        self.assertEqual(closed, [701, 702])
+        self.setup.SetupDiDestroyDeviceInfoList.assert_called_once_with(456)
+        self.setup.SetupDiCreateDeviceInfoList.assert_not_called()
+
+    def test_displayconfig_error_and_fallback_miss_raise_original_error(self):
+        self.user.DisplayConfigGetDeviceInfo.side_effect = None
+        self.user.DisplayConfigGetDeviceInfo.return_value = 87
+        entries = [(r"\\?\pci#other#{1ca05180}", 0, 0x9999, 801)]
+        closed = self._configure_arrival_fallback(entries)
+        # Re-override DisplayConfig to return non-zero error 87
+        self.user.DisplayConfigGetDeviceInfo.side_effect = None
+        self.user.DisplayConfigGetDeviceInfo.return_value = 87
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable \\(error 87\\)"):
+            dxgi.adapter_identity(0x20452)
+        self.assertEqual(closed, [801])
+        self.setup.SetupDiDestroyDeviceInfoList.assert_called_once_with(456)
+
+        self.setup.SetupDiGetClassDevsW.return_value = ctypes.c_void_p(-1).value
+        self.setup.SetupDiDestroyDeviceInfoList.reset_mock()
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable \\(error 87\\)"):
+            dxgi.adapter_identity(0x30452)
+        self.setup.SetupDiDestroyDeviceInfoList.assert_not_called()
+
+    def test_display_arrival_scan_runs_once_per_luid(self):
+        target_luid = 0x20452
+        self._configure_arrival_fallback([(r"\\?\pci#dgpu#{1ca05180}", 0, target_luid, 702)])
+
+        def calls():
+            return (self.setup.SetupDiGetClassDevsW.call_count,
+                    self.setup.SetupDiEnumDeviceInterfaces.call_count,
+                    self.gdi.D3DKMTOpenAdapterFromDeviceName.call_count)
+
+        self.assertEqual(dxgi.adapter_identity(target_luid), (ROOT, STARDESK))
+        after_hit = calls()
+        self.assertEqual(dxgi.adapter_identity(target_luid), (ROOT, STARDESK))
+        self.assertEqual(calls(), after_hit)
+
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable"):
+            dxgi.adapter_identity(0x9999)
+        after_miss = calls()
+        self.assertEqual(after_miss[0], after_hit[0] + 1)  # a different LUID still scans
+        with self.assertRaisesRegex(OSError, "DisplayConfig adapter path unavailable"):
+            dxgi.adapter_identity(0x9999)
+        self.assertEqual(calls(), after_miss)
+
+    def test_display_arrival_empty_instance_raises_and_closes_handles(self):
+        entries = [(r"\\?\pci#dgpu#{1ca05180}", 0, 0x20452, 901)]
+        closed = self._configure_arrival_fallback(entries)
+        self.setup.SetupDiGetDeviceInstanceIdW.side_effect = None
+        with self.assertRaisesRegex(OSError, "instance is empty"):
+            dxgi.adapter_identity(0x20452)
+        self.assertEqual(closed, [901])
+        self.setup.SetupDiDestroyDeviceInfoList.assert_called_once_with(456)
+
+
+class ComputeAdapterTests(unittest.TestCase):
+    def probe(self, entries, fail=None, fail_kind=None):
+        closed = []
+
+        def enum(ptr):
+            request = ptr._obj
+            self.assertEqual(request.filter, 1)
+            if not request.adapters:
+                request.count = len(entries)
+                return 0
+            for i, (luid, _, _) in enumerate(entries):
+                request.adapters[i] = dxgi._AdapterInfo(i + 1, dxgi._LUID(luid, -1))
+            return 0
+
+        def query(ptr):
+            q = ptr._obj
+            _, compute, bus = entries[q.handle - 1]
+            if q.handle == fail and fail_kind is None:
+                raise OSError()
+            if q.handle == fail and q.kind == fail_kind:
+                return 1
+            if q.kind == 15:
+                ctypes.c_uint.from_address(q.data).value = int(compute) << 11
+            else:
+                self.assertEqual(q.kind, 6)
+                dxgi._AdapterAddress.from_address(q.data).bus = bus
+            return 0
+
+        gdi = Mock(D3DKMTEnumAdapters3=enum, D3DKMTQueryAdapterInfo=query,
+                   D3DKMTCloseAdapter=lambda ptr: closed.append(ptr._obj.value))
+        with patch.object(ctypes, "WinDLL", return_value=gdi, create=True):
+            result = dxgi.compute_luids()
+        self.assertEqual(closed, list(range(1, len(entries) + 1)))
+        return result
+
+    def test_compute_only_and_unique_in_both_directions(self):
+        result, incomplete = self.probe([(1, False, 0x401), (2, True, 0x906), (3, True, 6),
+                                         (4, True, 6), (5, True, 7), (5, True, 8)])
+        self.assertFalse(incomplete)
+        self.assertEqual(result, {(9, (6, 0, 0)): 0xffffffff00000002,
+                                  (0, (6, 0, 0)): None, (0, (7, 0, 0)): None, (0, (8, 0, 0)): None})
+
+    def test_partial_query_keeps_other_matches_and_releases_all_handles(self):
+        entries = [(1, True, 0x401), (2, True, 0x906)]
+        for kind in (None, 15, 6):
+            with self.subTest(kind=kind):
+                result = self.probe(entries, fail=1, fail_kind=kind)
+                self.assertEqual(result, ({(9, (6, 0, 0)): 0xffffffff00000002}, True))
+        # A failed address query does not make a duplicate LUID unique.
+        entries[0] = (2, True, 0x401)
+        self.assertEqual(self.probe(entries, fail=1, fail_kind=6), ({(9, (6, 0, 0)): None}, True))
+
+    def test_missing_api_is_distinct_from_a_successful_empty_scan(self):
+        with patch.object(ctypes, "WinDLL", return_value=object(), create=True):
+            self.assertEqual(dxgi.compute_luids(), ({}, True))
+        self.assertEqual(self.probe([]), ({}, False))
+        self.assertEqual(self.probe([(2, False, 6)]), ({}, False))
 
 
 class AdapterIdentityTests(unittest.TestCase):
@@ -196,7 +379,8 @@ class AdapterIdentityTests(unittest.TestCase):
         self.assertIn(a.name, output.getvalue())
         self.assertIn(a.identity_status, output.getvalue())
 
-    def test_enumeration_keeps_slots_and_does_not_query_root_pci_location(self):
+    def test_enumeration_hides_root_display_and_does_not_query_its_pci_location(self):
+        # #238: a ROOT\DISPLAY adapter is a virtual display with no memory or engines of its own.
         luids = [0x142f1, 0x1295f, 0x20452]
 
         def enum(factory, index, out):
@@ -225,17 +409,21 @@ class AdapterIdentityTests(unittest.TestCase):
                 patch.object(dxgi, "_vcall", side_effect=vcall), \
                 patch.object(dxgi, "adapter_identity", side_effect=identity), \
                 patch.object(dxgi, "adapter_pci_address", return_value=(1, 0, 0)) as pci:
-            adapters = ordered_adapters(dxgi.enumerate_adapters(strict=True))
-        self.assertEqual([a.luid for a in adapters], luids)
-        self.assertEqual([a.name for a in adapters], ["NVIDIA Quadro P620", "Intel(R) UHD Graphics 630", STARDESK])
-        self.assertIsNone(select_adapter(adapters, 2).pci_address)
+            found = dxgi.enumerate_adapters(strict=True)
+        adapters = ordered_adapters(found)
+        self.assertEqual([a.luid for a in adapters], luids[:2])
+        self.assertEqual([a.name for a in adapters], ["NVIDIA Quadro P620", "Intel(R) UHD Graphics 630"])
+        self.assertTrue(found[2].software)
+        self.assertIsNone(found[2].pci_address)
         self.assertEqual([call.args[0] for call in pci.call_args_list], luids[:2])
-        output = io.StringIO()
+        out, err = io.StringIO(), io.StringIO()
         with patch("sys.argv", ["gputaskman", "--list-gpus"]), patch("gputaskman.cli._check_platform"), \
-                patch("gputaskman.collector.enumerate_adapters", return_value=adapters), \
-                contextlib.redirect_stdout(output):
+                patch("gputaskman.collector.enumerate_adapters", return_value=found), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             main()
-        self.assertIn(f"2: {STARDESK} (ROOT display adapter, LUID 0x0000000000020452)", output.getvalue())
+        self.assertNotIn(STARDESK, out.getvalue())
+        self.assertIn(f"Hidden (virtual display, no GPU to monitor): {STARDESK}", err.getvalue())
+        self.assertNotIn("software rendering", err.getvalue())
 
     def test_basic_render_stand_ins_are_hidden_with_a_reason(self):
         # The reporter's machine (#133): two RTX 3090s plus two Basic Render adapters without the software flag.

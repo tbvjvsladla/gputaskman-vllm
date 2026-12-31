@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from .collector import VENDOR_NVIDIA, Collector, Snapshot, ordered_adapters, select_adapter
 from .dxgi import Adapter, enumerate_adapters
 from .nvml import mark_unsafe
+from .tcc import TccAdapter
 
 
 @dataclass
@@ -25,7 +26,7 @@ def _location(adapter: Adapter) -> tuple | None:
     # LUIDs may change after re-enabling. A unique PCI location plus device description
     # can bridge that change; never match by name or enumeration index alone.
     if adapter.pci_address is not None:
-        return adapter.pci_address, adapter.vendor_id, adapter.name
+        return adapter.pci_location, adapter.vendor_id, adapter.name
     return None
 
 
@@ -78,18 +79,29 @@ class LiveCollectors:
                 self._schedule_retry(slot, now)
 
     def _reconcile(self, adapters: list[Adapter], now: float) -> None:
+        # Failed KMT enumeration is not evidence of removal. Preserve the known MCDM LUID for
+        # that PCI key only, so genuine DXGI removals still disable unsafe driver calls.
+        for i, adapter in enumerate(adapters):
+            if isinstance(adapter, TccAdapter) and adapter.kmt_unavailable:
+                prior = next((a for a in self.adapters if isinstance(a, TccAdapter)
+                              and a.has_pdh_luid and a.pci_key == adapter.pci_key), None)
+                if prior and all(a.luid != prior.luid for a in adapters):
+                    adapters[i] = prior
+                    self.discovery_error = "Windows compute-only discovery unavailable; retaining last known LUID."
         remaining = list(adapters)
         for slot in self.slots:
             old = slot.adapter
-            if old is not None and old.vendor_id == VENDOR_NVIDIA and all(a.luid != old.luid for a in adapters):
-                mark_unsafe()
+            if (old is not None and old.vendor_id == VENDOR_NVIDIA
+                    and (not isinstance(old, TccAdapter) or old.has_pdh_luid)
+                    and all(a.luid != old.luid for a in adapters)):
+                mark_unsafe()  # only disappearance of a real Windows LUID signals possible driver loss
             match = next((a for a in remaining if old and a.luid == old.luid), None)
             if match is None and old is not None:
                 location = _location(old)
                 candidates = [a for a in remaining if location is not None and _location(a) == location]
                 if (len(candidates) == 1
-                        and sum(a.pci_address == old.pci_address for a in adapters) == 1
-                        and sum(s.adapter.pci_address == old.pci_address
+                        and sum(a.pci_location == old.pci_location for a in adapters) == 1
+                        and sum(s.adapter.pci_location == old.pci_location
                                 for s in self.slots if s.adapter) == 1):
                     match = candidates[0]
             if old is None and remaining:

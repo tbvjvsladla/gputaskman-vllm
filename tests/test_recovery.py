@@ -553,6 +553,7 @@ class RecoveryUiTests(IsolatedAsyncioTestCase):
         app.on_data_table_row_highlighted(event)
         self.assertIsNone(app.selected_key)
 
+    @patch.object(nvml, "_unsafe", False)
     async def test_histories_and_row_ownership_stay_in_stable_slots_across_recovery(self):
         first, second = adapter(1), adapter(2, 0x1002, 2)
         topology = [first, second]

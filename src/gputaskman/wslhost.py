@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from .pdh import (
     ENGINE_UNAVAILABLE_REASON, _ADAPTER_RE, _ENGINE_RE, _PROC_RE, AdapterGpu, ProcGpu,
-    _norm_engine, luid_key, valid_engine_counter,
+    _MemorySums, _norm_engine, luid_key, valid_engine_counter,
 )
 
 _POWERSHELL_FALLBACK = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -76,8 +76,13 @@ public static class GtmPdh {
                     uint status = (uint)Marshal.ReadInt32(item, IntPtr.Size);
                     double value = BitConverter.Int64BitsToDouble(Marshal.ReadInt64(item, IntPtr.Size + 8));
                     // A valid zero is a reading, including zero-size vmwp.exe contexts used for matching.
-                    if (status != 0 && status != 1) continue;
-                    string name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item)).Replace("\\", "\\\\").Replace("\"", "\\\"");
+                    if (status != 0 && status != 1) {
+                        if (keys[i] == "utilization percentage") continue;
+                        value = -1;  // invalidate this memory field across all instances
+                    }
+                    IntPtr ptr = Marshal.ReadIntPtr(item);
+                    if (ptr == IntPtr.Zero) continue;
+                    string name = Marshal.PtrToStringUni(ptr).Replace("\\", "\\\\").Replace("\"", "\\\"");
                     if (!first) sb.Append(',');
                     first = false;
                     sb.Append("[\"").Append(keys[i]).Append("\",\"").Append(name).Append("\",").Append(value.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(']');
@@ -134,7 +139,8 @@ class HostSample:
     names: dict[int, str] = field(default_factory=dict)  # {host pid: process name without .exe}
     # {host luid: {host pid: [Local Usage per instance]}}. vmwp.exe has one instance per guest GPU context
     # (roughly one per Linux process using the GPU), all with the same name: sizes without owners.
-    contexts: dict[int, dict[int, list[float]]] = field(default_factory=dict)
+    # None marks an invalid Local Usage instance. An absent PID has no contexts on this adapter.
+    contexts: dict[int, dict[int, list[float] | None]] = field(default_factory=dict)
 
 
 def parse_line(line: str, now: float | None = None) -> HostSample | None:
@@ -149,6 +155,7 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
     adapters: dict[int, AdapterGpu] = defaultdict(AdapterGpu)
     contexts: dict[int, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
     invalid_processes: set[tuple[int, int]] = set()
+    memory = _MemorySums()
 
     def proc(luid: int, pid: int) -> ProcGpu:
         per_adapter = procs[luid]
@@ -156,11 +163,19 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
             per_adapter[pid] = ProcGpu(available=set())
         return per_adapter[pid]
 
-    for row in data.get("s") or []:
+    rows = data.get("s")
+    for row in rows if isinstance(rows, list) else ():
         try:
-            counter, instance, value = str(row[0]).lower(), str(row[1]).lower(), float(row[2])
-        except (TypeError, ValueError, IndexError):
+            counter, instance = str(row[0]).lower(), str(row[1]).lower()
+        except (TypeError, IndexError, KeyError):
             continue
+        try:
+            raw_val = row[2]
+            if isinstance(raw_val, bool):
+                raise TypeError("boolean counter value")
+            value = float(raw_val)
+        except (TypeError, ValueError, OverflowError, IndexError, KeyError):
+            value = -1.0  # A named counter instance with no usable value makes its group incomplete.
         if counter == "utilization percentage":
             m = _ENGINE_RE.match(instance)
             if m:
@@ -180,33 +195,37 @@ def parse_line(line: str, now: float | None = None) -> HostSample | None:
                 luid, pid = luid_key(m[2], m[3]), int(m[1])
                 g = proc(luid, pid)
                 attr = _PROC_FIELDS[counter]
-                setattr(g, attr, getattr(g, attr) + value)  # vmwp.exe has one instance per guest context
-                g.available.add(attr)
+                memory.add(g, attr, value)
                 if attr == "dedicated":
                     contexts[luid][pid].append(value)
         elif counter in _ADAPTER_FIELDS:
             m = _ADAPTER_RE.match(instance)
             if m:
-                a = adapters[luid_key(m[1], m[2])]
-                attr = _ADAPTER_FIELDS[counter]
-                setattr(a, attr, (getattr(a, attr) or 0.0) + value)
-    for pid, name in (data.get("n") or {}).items():
+                memory.add(adapters[luid_key(m[1], m[2])], _ADAPTER_FIELDS[counter], value)
+    memory.finish()
+    names = data.get("n")
+    for pid, name in (names.items() if isinstance(names, dict) else ()):
         try:
             sample.names[int(pid)] = str(name)
         except ValueError:
             continue
     sample.procs, sample.adapters = dict(procs), dict(adapters)
-    sample.contexts = {luid: dict(per) for luid, per in contexts.items()}
+    sample.contexts = {
+        luid: {pid: values if "dedicated" in procs[luid][pid].available else None for pid, values in per.items()}
+        for luid, per in contexts.items()
+    }
     return sample
 
 
 def match_adapter(sample: HostSample, device_used: float | None) -> int | None:
     """WSL's adapter LUIDs differ from the host's, so pair the host adapter whose dedicated usage matches
     NVML's device-wide usage. Ambiguous or distant matches return None: no host data beats wrong data."""
-    if not device_used or not sample.adapters:
+    if device_used is None or not math.isfinite(device_used) or device_used <= 0 or not sample.adapters:
         return None
-    ranked = sorted(((luid, a) for luid, a in sample.adapters.items() if a.dedicated is not None),
-                    key=lambda kv: abs(kv[1].dedicated - device_used))
+    ranked = sorted(
+        ((luid, a) for luid, a in sample.adapters.items() if a.dedicated is not None and math.isfinite(a.dedicated)),
+        key=lambda kv: abs(kv[1].dedicated - device_used),
+    )
     if not ranked:
         return None
     luid, best = ranked[0]
@@ -351,10 +370,18 @@ class ContextTracker:
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
-            if data.get("boot_id") == self.boot_id and self.boot_id:
-                self.cached_foreign = [float(v) for v in data["foreign"]]
-                self.luid = int(data["luid"])
-        except (OSError, ValueError, KeyError, TypeError):
+            if isinstance(data, dict) and data.get("boot_id") == self.boot_id and self.boot_id:
+                raw_foreign = data["foreign"]
+                raw_luid = data["luid"]
+                if not isinstance(raw_foreign, list) or isinstance(raw_luid, bool):
+                    raise TypeError("malformed cache entry")
+                foreign = [float(v) for v in raw_foreign
+                           if not isinstance(v, bool) and isinstance(v, (int, float))
+                           and math.isfinite(float(v)) and float(v) > 0]
+                luid = int(raw_luid)
+                self.cached_foreign = foreign
+                self.luid = luid
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
             pass
 
     def _reset(self) -> None:
@@ -415,7 +442,7 @@ class ContextTracker:
         except OSError:
             pass
 
-    def update(self, luid: int, contexts: list[float], holders: list[tuple[object, float]],
+    def update(self, luid: int, contexts: list[float] | None, holders: list[tuple[object, float]],
                now: float | None = None) -> tuple[dict[object, ContextGuess], str]:
         """contexts: vmwp.exe sizes, newest first. holders: (pid, start time) of every Linux process in this
         distro with /dev/dxg open, this monitor included. Returns ({pid: guess}, reason)."""
@@ -423,6 +450,10 @@ class ContextTracker:
         if luid != self.luid:
             self.luid, self.cached_foreign = luid, []
             self._reset()
+        if contexts is None:
+            # An incomplete VM reading is a gap. Otherwise all returning contexts look foreign.
+            self._reset()
+            return {}, "Windows VM Local Usage is unavailable"
         start = dict(holders)
         replaced = set()
         for pid, started in start.items():

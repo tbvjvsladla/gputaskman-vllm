@@ -6,12 +6,14 @@ import functools
 import os
 from collections import deque
 from contextlib import ExitStack
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .config import AppConfig
 
 from rich.console import Group
+from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 from textual import work
@@ -24,32 +26,77 @@ from textual.worker import get_current_worker
 
 from . import __version__
 from .collector import BACKEND, Collector, ProcRow, Snapshot, enumerate_adapters, ordered_adapters
-from .dxgi import VENDOR_NVIDIA
 from .host import HostSample, HostSampler
+from .grace import NumaCache
 from .llm import (
     LOG_HISTORY_LABEL,
     LlmView,
     VllmMemoryBreakdown,
     gb,
+    offload_text,
     log_buffer_text,
     redact_cmdline,
     server_gauge_text,
     vllm_rate_text,
 )
 from .nvml import NvDevice, format_metric
+from .procinfo import VLLM_PIPELINE_NOTE
 from .recovery import LiveCollectors
-from .report import (DRM_RESIDENT_NOTE, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
-                     inferred_note, intel_memory_note, macos_memory_label, macos_note, vram_label, vram_total_label,
-                     wddm_fallback_note, wsl_note)
+from .vllm_endpoints import EndpointSampler
+from .report import (DRM_RESIDENT_NOTE, MAPPED_NOTE, platform_device_line, unified_platform, WDDM_DEVICE_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_shared_counters, has_wddm_counters,
+                     c2c_line, inferred_note, intel_memory_note, macos_memory_label, macos_note, numa_line, numa_note,
+                     vram_label, vram_total_label, wddm_fallback_note, wsl_note)
+
+# Width of the " used / total" label on the VRAM line; " 999.99 GB / 999.99 GB" is 22, so labels up to 1 TB line up.
+USED_LABEL_WIDTH = 22
+# Widths of the free and shared(RAM) columns after it, at their widest, so a reading going from 9 to 11 GB doesn't
+# move the bar.
+FREE_SLOT_WIDTH = len("   free 999.99 GB")
+SHARED_SLOT_WIDTH = len("   shared(RAM) 999.99 GB")
+
+
+@dataclass(frozen=True)
+class VramLayout:
+    """How the VRAM lines of the GPUs on screen line up (#159): the same prefix width and room for the widest tail
+    any of them has, so the bar, used/total, free and shared(RAM) start in the same columns on every GPU. One GPU on
+    its own gets only the room it needs."""
+    prefix: int = len("VRAM ")
+    free_slot: bool = False  # some GPU shows free: one without it leaves the slot blank before shared(RAM)
+    tail: int = 0
+
+
+def vram_prefix(s: Snapshot) -> str:
+    return ("GPU mem " if unified_platform(s) or (s.backend == "metal" and macos_memory_label(s) != "VRAM")
+            else "VRAM ")
+
+
+def vram_tail(s: Snapshot) -> tuple[float | None, float | None]:
+    """free and shared(RAM) for the end of the VRAM line; None for one that isn't shown."""
+    free = s.vram_free if s.shared_is_spill or s.c2c_enabled else None
+    shared = s.shared_used if s.shared_used is not None and s.shared_used > 64 << 20 else None
+    return free, shared
+
 
 KIND_STYLE = {
     "LLM": "bold magenta", "decision": "bold orchid", "decision?": "orchid",
     "embedding": "plum2", "speech": "light_sky_blue1", "diffusion": "orchid",
-    "AI": "medium_purple1", "compute": "orange3", "3D/game": "green3",
+    "AI": "medium_purple1", "AI+video": "medium_purple1", "compute": "orange3", "3D/game": "green3",
     "video": "yellow", "browser": "dodger_blue2", "app": "cyan", "compositor": "grey50",
     "kernel": "grey50", "system": "grey50", "wsl-vm": "bold spring_green2", "external": "grey50",
 }
 SEG_STYLE = {"weights": "magenta", "kv": "dark_orange", "compute": "yellow", "runtime": "grey58", "unknown": "grey42"}
+
+
+def kind_label(kind: str) -> Text:
+    parts = kind.split("+")
+    if len(parts) > 1 and all(p in KIND_STYLE for p in parts):
+        text = Text()
+        for i, p in enumerate(parts):
+            if i:
+                text.append("+", "grey62")
+            text.append(p, KIND_STYLE[p])
+        return text
+    return Text(kind, style=KIND_STYLE.get(kind, ""))
 SPARK = "▁▂▃▄▅▆▇█"
 
 EXPLAIN = {
@@ -71,6 +118,8 @@ EXPLAIN = {
     "diffusion": "Model components are identified from launch arguments; GPU allocations cannot be split by component.",
     "AI": "ML runtime allocations (tensors, workspaces). PyTorch: torch.cuda.memory_summary(); "
           "ONNX Runtime/DirectML pools are opaque from outside.",
+    "AI+video": "Loads an ML runtime and is decoding or encoding video right now (for example a call app's "
+                "background blur). Memory holds both ML allocations and video frames; they cannot be split from outside.",
     "app": "UI surfaces: swap chains, window back-buffers, cached bitmaps/glyphs.",
 }
 
@@ -85,6 +134,8 @@ EXPLAIN_NON_WINDOWS = {
 
 def explain(r: ProcRow) -> str:
     """The kind's one-paragraph explanation, in the wording that fits the OS the process runs on."""
+    if r.detail.vllm_pipeline_worker:
+        return VLLM_PIPELINE_NOTE
     on_windows = BACKEND == "wddm" or r.origin == "windows"
     if not on_windows and r.kind in EXPLAIN_NON_WINDOWS:
         return EXPLAIN_NON_WINDOWS[r.kind]
@@ -102,7 +153,7 @@ This display-only choice applies to all GPUs and resets to full when the app res
 | Layer | Source | Works for |
 |---|---|---|
 | **Device** telemetry | NVML, AMD ADL, optional AMD SMI, Intel WDDM activity on Windows; amdgpu or Intel (i915) sysfs on Linux | availability varies by GPU and driver |
-| **Per-process** VRAM, shared RAM, per-engine load | Windows WDDM counters (dxgkrnl); DRM fdinfo for amdgpu or Intel (i915) on Linux | workloads visible to WDDM or DRM |
+| **Per-process** VRAM, shared RAM, per-engine load | Windows GPU counters (dxgkrnl); DRM fdinfo for amdgpu or Intel (i915) on Linux | workloads visible to WDDM, matched MCDM or DRM |
 | **Which runtime** (CUDA, HIP, Vulkan, D3D12, ggml, ONNX, PyTorch...) | DLLs mapped in the process | everything |
 | **Which model file** | memory-mapped files + command line | llama.cpp, stable-diffusion.cpp, LM Studio, Ollama |
 | **Model name & kind** (LLM, decision, embedding, speech) | GGUF header, Ollama/LM Studio/Hugging Face stores, local server APIs | GGUF family |
@@ -122,7 +173,11 @@ GGUF kind is missing. It does not confirm the kind, GPU residency, or execution.
 candidates remain unproven; engine activity is measured per process, not per model.
 
 **Linux / WSL:** on native Linux, per-process VRAM and SM/encoder/decoder load come from NVML
-(no shared-memory or commit counters exist there, so those columns stay blank). **AMD GPUs on Linux**
+(no shared-memory or commit counters exist there, so those columns stay blank). On **Grace Hopper
+and Grace Blackwell** systems where NVML confirms NVLink-C2C, the device panel shows CPU NUMA
+capacities (and the selected GPU's HBM NUMA node when online in sysfs), and the inspector shows
+each local process's resident `/proc/<pid>/numa_maps` placement without adding CPU RAM or mapped
+HBM to VRAM or spill. **AMD GPUs on Linux**
 (`amdgpu`) use sysfs for the device and DRM fdinfo (`/proc/<pid>/fdinfo`) per process: VRAM,
 GTT (GPU memory in system RAM, shown as Shared), and gfx/compute/video engine time (`n/a` for a new client's
 first sample and for ROCm/HIP processes: their compute runs on `/dev/kfd` queues the kernel doesn't time per
@@ -140,6 +195,10 @@ the size of the card's local-memory PCI window (an estimate; unknown on an integ
 the VRAM column, not dedicated VRAM; Shared/Paged and device-wide memory/load stay unavailable.
 Engine timing requires kernel support and administrator-enabled profiling; the monitor never enables it.
 Proprietary `/dev/mali*` and `lima` drivers are not supported. Mali hardware is not yet validated.
+**Apple silicon on Asahi Linux** (`asahi`) is detected, and processes holding the GPU are listed, but the driver
+publishes no DRM fdinfo: per-process GPU% and device-wide memory/load stay unavailable, and memory is a `~`
+estimate of the GPU buffers each process has mapped (never summed). Clock shows the devicetree maximum;
+temperature and power need the SMC's GPU sensors in the devicetree.
 Only processes you can inspect are
 listed, and the header says how many it couldn't; run with `sudo` to see other users'. Under **WSL**, Windows
 charges all Linux GPU memory to the VM (`vmwp.exe`), so VRAM and load are device-wide only; rows
@@ -160,7 +219,9 @@ process ("Local Usage" when available). The adapter counter is the total, not th
 
 **Shared** = GPU-accessible system RAM. This can include pinned host buffers or intentional
 allocations, not just overflow. Large usage under VRAM pressure can indicate fallback;
-the counter alone does not prove it.
+the counter alone does not prove it. An LLM's Shared turns red only when its GPU has less
+than 10% of its VRAM free, or free VRAM is unknown. On Windows and WSL2, confirmed NVLink-C2C
+suppresses this warning. Shared CPU RAM stays separate from local VRAM.
 
 **PAGED** on Windows is max(Total Committed - Local Usage - Non Local Usage, 0), an estimate of
 non-resident committed memory, not a measured eviction count or proof of pagefile activity.
@@ -181,7 +242,7 @@ it is never GPU bytes and never added to a GPU total. `n/a` means the OS wouldn'
 row seen from WSL); `…` means one more sample is needed. Inside WSL they describe the Linux VM.
 `--no-system` hides them.
 
-Keys: `↑/↓` select · `s` sort · `c` chart · `a` show all · `m` slim/full · `l` layout · `p` pause · `?` this help · `q` quit
+Keys: `↑/↓` select · `s` sort or click a column label to sort and reverse · `c` chart · `a` show all · `m` slim/full · `l` layout · `p` pause · `?` this help · `q` quit
 
 Press **l** (or click **Layout** in the footer) to cycle the vertical order of the three main panels
 (`1` Dashboard, `2` Process list, `3` Inspector) across four layouts:
@@ -591,6 +652,31 @@ def render_vllm_breakdown(
     return lines
 
 
+def _text_sort(value: str, row: ProcRow) -> tuple[bool, str, str, int]:
+    """Case-insensitive text order; blank/unknown text stays last, like unknown counters."""
+    text = value.strip().casefold()
+    return (not text, text, row.name.casefold(), row.pid)
+
+
+def _counter_sort(value: float | None) -> tuple[bool, float]:
+    return (value is None, -value if value is not None else 0)
+
+
+def _paged_sort(row: ProcRow, snap: Snapshot) -> tuple[bool, float]:
+    if snap.backend == "metal":
+        return _counter_sort(row.gpu.graphics_swapped if row.gpu.attributed else None)
+    known = has_wddm_counters(snap, row) and row.gpu.paged_available
+    return _counter_sort(row.gpu.paged_out if known else None)
+
+
+def _engine_sort(row: ProcRow, snap: Snapshot, *names: str) -> tuple[bool, float, str, int]:
+    """Descending engine load; rows without engine counters rank last, never as a measured zero."""
+    if snap.backend == "metal" or not has_engine_counters(snap, row):
+        return (True, 0.0, row.name.casefold(), row.pid)
+    load = sum(row.gpu.engines.get(name, 0.0) for name in names)
+    return (False, -load, row.name.casefold(), row.pid)
+
+
 class GpuTaskManager(App):
     TITLE = "gputaskman"
     CSS = """
@@ -619,12 +705,29 @@ class GpuTaskManager(App):
         Binding("p", "pause", "Pause"),
         Binding("question_mark", "help", "Explain"),
     ]
-    SORTS = [("VRAM", lambda r: -(r.gpu.shown_vram or 0)), ("GPU%", lambda r: -r.gpu.gpu_pct),
-             ("Shared", lambda r: -r.gpu.shared),
-             ("paged", lambda r: -(r.gpu.paged_out if r.gpu.graphics_swapped is None else r.gpu.graphics_swapped)),
-             ("name", lambda r: r.name.lower())]
-    SYSTEM_SORTS = [("RAM", lambda r: (r.ram is None, -(r.ram or 0))),  # unknown last; a measured 0 is not unknown
-                    ("CPU%", lambda r: (r.cpu is None, -(r.cpu or 0)))]
+    # Starting at VRAM, left to right across the table's columns, wrapping back to PID then VRAM.
+    # The first item of each key marks missing readings independently of sort direction.
+    SORTS = [("VRAM", lambda r, s=None: _counter_sort(r.gpu.shown_vram)),
+             ("Shared", lambda r, s: _counter_sort(r.gpu.shared if has_shared_counters(s, r) else None)),
+             ("paged", _paged_sort),
+             ("GPU%", lambda r, s: _counter_sort(r.gpu.gpu_pct if has_engine_counters(s, r) else None)),
+             ("3D", lambda r, s: _engine_sort(r, s, "3d", "compute")),
+             ("Copy", lambda r, s: _engine_sort(r, s, "copy")),
+             ("Video", lambda r, s: _engine_sort(r, s, "decode", "encode", "video")),
+             ("RAM", lambda r, s: _counter_sort(r.ram)),
+             ("CPU%", lambda r, s: _counter_sort(r.cpu)),
+             ("inside", lambda r, s: _text_sort(r.inside, r)),
+             ("GPU", lambda r, s: (r.gpu_index is None or (s.backend == "wsl" and not r.host),
+                                   r.gpu_index, r.name.casefold(), r.pid)),
+             ("PID", lambda r, s: (False, r.pid, r.kind.casefold(), r.name.casefold())),
+             ("name", lambda r, s: _text_sort(r.name, r)),
+             ("Kind", lambda r, s: _text_sort(r.kind, r)),
+             ("Runtime", lambda r, s: _text_sort(" ".join(r.detail.runtimes[:3]), r))]
+    # Which column each sort key orders (the sort lambdas above already set the direction).
+    SORT_COLUMNS = {"VRAM": "VRAM", "Shared": "Shared", "paged": "Paged", "GPU%": "GPU%",
+                    "3D": "3D", "Copy": "Copy", "Video": "Video", "RAM": "RAM", "CPU%": "CPU%",
+                    "inside": "What's inside", "GPU": "GPU", "PID": "PID", "name": "Process",
+                    "Kind": "Kind", "Runtime": "Runtime"}
     CHART_COLORS = {
         "GPU": "#4ade80",
         "SM clock": "#fb923c",
@@ -638,11 +741,12 @@ class GpuTaskManager(App):
     CHARTS = tuple(CHART_COLORS)
 
     def __init__(self, gpu_index: int | None = None, interval: float = 1.0, host: bool = True,
-                 system: bool = True, config: AppConfig | None = None) -> None:
+                 system: bool = True, config: AppConfig | None = None,
+                 vllm_endpoints: EndpointSampler | None = None) -> None:
         super().__init__()
         self.config = config
         self.system = system
-        self.sorts = self.SORTS + self.SYSTEM_SORTS if system else self.SORTS
+        self.vllm_endpoints = vllm_endpoints
         self.host_sample: HostSample | None = None
         self.host_error: str | None = None
         self._sampler: HostSampler | None = None
@@ -653,10 +757,13 @@ class GpuTaskManager(App):
         self.host = host
         self.snap: Snapshot | None = None
         self.snapshots: list[Snapshot] = []
+        self.sorts = self._visible_sorts()
         self._histories: dict[int, dict[str, deque]] = {}
         self._row_snapshots: dict[str, Snapshot] = {}
         self.selected_key: str | None = None  # ProcRow.key: Linux and Windows host PIDs can collide
         self.sort_idx = 0
+        self.sort_reverse = False
+        self._shown_sort: str | None = None
         self.show_all = False
         self.paused = False
         self.monitoring = False
@@ -705,15 +812,64 @@ class GpuTaskManager(App):
 
     def on_mount(self) -> None:
         t = self.query_one("#procs", DataTable)
-        cols = ["PID", "Process", "Kind", "Runtime", "VRAM", "Shared", "Paged", "GPU%", "3D", "Copy", "Video"]
-        if self.system:
-            cols += ["RAM", "CPU%"]
-        for col in (*cols, "What's inside"):
-            t.add_column(col, key=col)
+        self._set_columns(t, self.sorts[self.sort_idx][0])
         self.query_one("#device", Static).border_subtitle = f"v{__version__}"
         self.query_one("#inspector", Static).border_subtitle = f"layout: {self.layout_label} (l)"
         t.focus()
         self.poll()
+
+    def _table_columns(self) -> list[str]:
+        cols = ["PID", "Process", "Kind", "Runtime", "VRAM", "Shared", "Paged", "GPU%", "3D", "Copy", "Video"]
+        if self.system:
+            cols += ["RAM", "CPU%"]
+        cols.append("What's inside")
+        if len(self.snapshots) > 1:
+            cols.append("GPU")
+        return cols
+
+    def _visible_sorts(self):
+        columns = self._table_columns()
+        return [pair for pair in self.SORTS if self.SORT_COLUMNS[pair[0]] in columns]
+
+    def _set_columns(self, t: DataTable, sort_name: str) -> None:
+        """(Re)build headers, underlining the sorted column's label."""
+        active = self.SORT_COLUMNS.get(sort_name)
+        t.clear(columns=True)
+        for col in self._table_columns():
+            label = Text(col, style="underline") if col == active else Text(col)
+            t.add_column(label, key=col)
+        self._shown_sort = sort_name
+
+    def _mark_sort_column(self, t: DataTable, sort_name: str) -> None:
+        """Move the underline to the sorted column without rebuilding the table's columns."""
+        active = self.SORT_COLUMNS.get(sort_name)
+        for key, column in t.columns.items():
+            title = str(key.value)
+            column.label = Text(title, style="underline") if title == active else Text(title)
+
+    def _scroll_sort_into_view(self) -> None:
+        """Keep the sorted column's header visible when cycling with s on a narrow terminal."""
+        name = self.SORT_COLUMNS.get(self.sorts[self.sort_idx][0])
+        t = next(iter(self.query("#procs")), None)
+        if name is None or not isinstance(t, DataTable):
+            return
+        key = next((key for key in t.columns if str(key.value) == name), None)
+        if key is None:
+            return
+        viewport = t.scrollable_content_region.width
+        if viewport <= 0:
+            return
+        region = t._get_column_region(t.get_column_index(key))
+        left = float(t.scroll_x)
+        right = left + viewport
+        target = left
+        if region.x < left:
+            target = float(region.x)
+        elif region.x + region.width > right:
+            target = float(region.x + region.width - viewport)
+        target = max(0.0, min(target, float(t.max_scroll_x)))
+        if target != left:
+            t.scroll_to(x=target, y=None, animate=False, force=True)
 
     @work(thread=True, exclusive=True)
     def poll(self) -> None:
@@ -727,6 +883,10 @@ class GpuTaskManager(App):
                 while not worker.is_cancelled:
                     if not self.paused:
                         snapshots = live.sample()
+                        if self.vllm_endpoints:
+                            readings = self.vllm_endpoints.sample()
+                            for snapshot in snapshots:
+                                snapshot.vllm_endpoints = readings
                         host = self._sample_host()
                         if not worker.is_cancelled:
                             self.call_from_thread(self.apply_all, snapshots, host)
@@ -738,8 +898,10 @@ class GpuTaskManager(App):
                    list(range(len(ordered_adapters(enumerate_adapters())))) or [0])
         with ExitStack() as stack:
             collectors = []
+            numa_cache = NumaCache()
             for index in indices:
                 collector_kwargs: dict[str, object] = {
+                    "numa_cache": numa_cache,
                     "scan_budget": Collector.SCAN_BUDGET / len(indices),
                     "host": self.host and not (BACKEND == "wsl" and len(indices) > 1),
                 }
@@ -754,6 +916,10 @@ class GpuTaskManager(App):
             while not worker.is_cancelled:
                 if not self.paused:
                     snapshots = [collector.sample() for collector in collectors]
+                    if self.vllm_endpoints:
+                        readings = self.vllm_endpoints.sample()
+                        for snapshot in snapshots:
+                            snapshot.vllm_endpoints = readings
                     host = self._sample_host()
                     if not worker.is_cancelled:
                         self.call_from_thread(self.apply_all, snapshots, host)
@@ -789,17 +955,21 @@ class GpuTaskManager(App):
                 hp = host.proc(row.pid, row.detail.create_time) if host and not row.host else None
                 row.ram, row.cpu = (hp.rss, hp.cpu_pct) if hp else (None, None)
         multi = len(snapshots) > 1
-        if self.snapshots and multi != (len(self.snapshots) > 1) and self.selected_key is not None:
+        columns_changed = multi != (len(self.snapshots) > 1)
+        if self.snapshots and columns_changed and self.selected_key is not None:
             if multi:
                 self.selected_key = f"0:{self.selected_key}"
             else:
                 self.selected_key = self.selected_key[2:] if self.selected_key.startswith("0:") else None
         self.snapshots = snapshots
-        table = self.query_one("#procs", DataTable)
-        if multi and "GPU" not in table.columns:
-            table.add_column("GPU", key="GPU")
-        elif not multi and "GPU" in table.columns:
-            table.remove_column("GPU")
+        if columns_changed:
+            active = self.sorts[self.sort_idx]
+            self.sorts = self._visible_sorts()
+            if active in self.sorts:
+                self.sort_idx = self.sorts.index(active)
+            else:
+                self.sort_idx = 0
+                self.sort_reverse = False
         self._row_snapshots = {}
         for index, snap in enumerate(snapshots):
             for row in snap.procs:
@@ -876,10 +1046,11 @@ class GpuTaskManager(App):
             selector.value = selected
         self._clock_chart_label = self._clock_kind(self.snapshots[0])
         devices = []
+        layout = self.vram_layout(self.snapshots)
         for index, snap in enumerate(self.snapshots):
             if len(self.snapshots) > 1:
                 devices.append(Text(f"GPU {index}", style="bold"))
-            devices.append(self.render_device(snap))
+            devices.append(self.render_device(snap, layout))
         if self.system:
             system = self.query_one("#system", Static)
             system.border_title = "System (WSL VM, OS-reported)" if BACKEND == "wsl" else "System (OS-reported)"
@@ -949,7 +1120,18 @@ class GpuTaskManager(App):
         top_cpu.append("  ".join(f"{p.name} {p.cpu_pct:.0f}%" for p in busy) if busy else "idle" if rated else "…")
         return Group(ram, cpu, cores, hist, top_ram, top_cpu)
 
-    def render_device(self, s: Snapshot) -> Group:
+    def vram_layout(self, snaps: list[Snapshot]) -> VramLayout:
+        tails = [vram_tail(s) for s in snaps]
+        free_slot = any(free is not None for free, _ in tails)
+
+        def room(free: float | None, shared: float | None) -> int:
+            return ((FREE_SLOT_WIDTH if free is not None or (shared is not None and free_slot) else 0)
+                    + (SHARED_SLOT_WIDTH if shared is not None else 0))
+
+        return VramLayout(prefix=max((len(vram_prefix(s)) for s in snaps), default=len("VRAM ")),
+                          free_slot=free_slot, tail=max((room(*t) for t in tails), default=0))
+
+    def render_device(self, s: Snapshot, layout: VramLayout | None = None) -> Group:
         nv = s.nv
         name = s.adapter.name if s.adapter else (nv.name if nv else "GPU")
         if self.monitoring:
@@ -989,11 +1171,29 @@ class GpuTaskManager(App):
             parts = [(v * scale, KIND_STYLE.get(k, "white")) for k, v in order] if s.vram_used is not None else []
             other = max(s.vram_used - attributed * scale, 0) if s.vram_used is not None else 0
             parts.append((other, "grey35"))
-            width = max(min(self.size.width - 40, 90), 20)
-            vram = Text("VRAM " if s.backend != "metal" or macos_memory_label(s) == "VRAM" else "GPU mem ")
-            vram.append_text(stacked_bar(parts, s.vram_total, width))
+            # free and shared(RAM) go at the end of the VRAM line, after a fixed-width used/total label; the layout
+            # shared by all GPUs on screen puts them in the same column on every GPU (#159).
+            layout = layout or self.vram_layout([s])
+            free, shared = vram_tail(s)
+            tail = Text()
+            if free is not None:
+                tail.append(f"   free {gb(free)}".ljust(FREE_SLOT_WIDTH) if shared is not None else f"   free {gb(free)}",
+                            style="grey62")
+            elif shared is not None and layout.free_slot:
+                tail.append(" " * FREE_SLOT_WIDTH)  # another GPU shows free here: keep shared(RAM) in its column
+            if shared is not None:
+                tail.append(f"   shared(RAM) {gb(shared)}", style="yellow")
             used_label = gb(s.vram_used) if s.vram_used is not None else "N/A"
-            vram.append(f" {used_label} / {vram_total_label(s)}", style="bold")
+            used_text = f" {used_label} / {vram_total_label(s)}"
+            if layout.tail:
+                used_text = used_text.ljust(USED_LABEL_WIDTH)
+            # Same for every GPU on screen: it depends on the terminal and the widest tail, not on this GPU's own.
+            width = max(min(self.size.width - 40 - (layout.prefix - len("VRAM ")) - layout.tail, 90), 20)
+            # In a narrow terminal the line is cut with an ellipsis instead of wrapping onto a second row.
+            vram = Text(vram_prefix(s).ljust(layout.prefix), no_wrap=True, overflow="ellipsis")
+            vram.append_text(stacked_bar(parts, s.vram_total, width))
+            vram.append(used_text, style="bold")
+            vram.append_text(tail)
         legend = Text("     ")
         for k, v in order[:7]:
             legend.append("■ ", style=KIND_STYLE.get(k, "white"))
@@ -1001,26 +1201,20 @@ class GpuTaskManager(App):
         if other > 32 << 20:
             legend.append("■ ", style="grey35")
             legend.append(f"unattributed {gb(other)}  ")
-        if s.vram_used is not None and s.vram_total and s.shared_is_spill and not intel_memory_note(s):
-            nvml_memory = (s.backend == "nvml" or
-                           (s.backend == "wsl" and ((s.adapter and s.adapter.vendor_id == VENDOR_NVIDIA) or
-                                                    (nv and nv.source == "NVML"))))
-            free = nv.mem_free if nvml_memory and nv and nv.source == "NVML" else (
-                None if nvml_memory else max(s.vram_total - s.vram_used, 0))
-            if free is not None:
-                legend.append(f"free {gb(free)}", style="grey62")
-        if s.shared_used is not None and s.shared_used > 64 << 20:
-            legend.append(f"   shared(RAM) {gb(s.shared_used)}", style="yellow")
         if scale < 1.0:
             legend.append("   [bar normalized; labels are raw]", style="grey62")
         if s.backend == "wsl":
             legend.append("\n     " + wsl_note(s), style="grey62")
         if s.backend == "metal":
             legend.append("\n     " + macos_note(s), style="grey62")
+        if line := c2c_line(s):
+            legend.append("\n     " + line, style="grey62")
         if intel_memory_note(s):
             legend.append("\n     " + intel_memory_note(s), style="grey62")
         if s.counter_status:
             legend.append("\n     " + s.counter_status, style="grey62")
+        if s.c2c_note:
+            legend.append("\n     " + s.c2c_note, style="grey62")
         if s.process_status:
             legend.append(f"\n     DRM process scan: {s.process_status}.", style="grey62")
 
@@ -1032,6 +1226,10 @@ class GpuTaskManager(App):
             lines.append(Text(f"GPU {format_metric(nv.util_gpu, unit='%')}",
                               style=f"bold {self.CHART_COLORS['GPU']}"))
             lines.append(Text(WDDM_DEVICE_NOTE, style="grey70"))
+        elif nv and unified_platform(s):
+            line = platform_device_line(nv)
+            gpu, _, rest = line.partition("  ")
+            lines.append(Text.assemble((gpu, f"bold {self.CHART_COLORS['GPU']}"), ("  " + rest, "grey70")))
         elif nv:
             rx = nv.pcie_rx_kbs / 1024 if nv.pcie_rx_kbs is not None else None
             tx = nv.pcie_tx_kbs / 1024 if nv.pcie_tx_kbs is not None else None
@@ -1069,6 +1267,7 @@ class GpuTaskManager(App):
             if nv.throttle:
                 st.append("  throttle: " + ",".join(nv.throttle), style="yellow")
             lines.append(st)
+        lines.extend(Text(reading.text()) for reading in s.vllm_endpoints)
         return Group(*lines)
 
     def chart_series(self, index: int, nv: NvDevice | None) -> tuple[deque, float, str, str]:
@@ -1150,7 +1349,17 @@ class GpuTaskManager(App):
     def on_resize(self) -> None:
         if self.is_mounted and self.snap is not None:
             self.call_after_refresh(self.render_dashboard)
-            self.call_after_refresh(self.render_inspector)
+            self.call_after_refresh(self.render_inspector)  # its bar is sized to the window too
+
+    def _sorted_rows(self, rows: list[ProcRow], s: Snapshot) -> list[ProcRow]:
+        _, sort = self.sorts[self.sort_idx]
+
+        def key(row: ProcRow):
+            missing, *values = sort(row, self._row_snapshots.get(row.key, s))
+            # Reverse the values, not the placement of missing readings.
+            return (not missing if self.sort_reverse else missing, *values)
+
+        return sorted(rows, key=key, reverse=self.sort_reverse)
 
     def visible_rows(self, s: Snapshot) -> list[ProcRow]:
         rows = s.procs
@@ -1158,7 +1367,7 @@ class GpuTaskManager(App):
             rows = [r for r in rows if not r.gpu.attributed or r.gpu.dedicated >= 32 << 20 or r.gpu.gpu_pct >= 1 or r.gpu.shared >= 64 << 20
                     or (r.gpu.wddm_dedicated_usage or 0) >= 32 << 20 or (r.gpu.wddm_shared_usage or 0) >= 64 << 20
                     or r.gpu.paged_out >= 128 << 20 or (r.gpu.graphics_swapped or 0) >= 128 << 20 or r.llm]
-        rows = sorted(rows, key=self.sorts[self.sort_idx][1])
+        rows = self._sorted_rows(rows, s)
         vm = next((i for i, r in enumerate(rows) if r.kind == "wsl-vm"), None)
         if vm is not None and self.sorts[self.sort_idx][0] == "VRAM":
             # Linux rows share the WSL VM row's total: keep them under it, ordered by their inferred sizes.
@@ -1168,15 +1377,40 @@ class GpuTaskManager(App):
             rows = rest[:vm + 1] + linux + rest[vm + 1:]
         return rows
 
+    def summary_rows(self, s: Snapshot) -> list[tuple[str, int | None, str]]:
+        """Rows that explain VRAM missing from the list: (name, measured bytes, note). Never a guessed owner."""
+        out = []
+        if not self.show_all:
+            shown = {r.key for r in self.visible_rows(s)}
+            hidden = [r for r in s.procs if r.key not in shown]
+            if hidden:
+                measured = all(r.gpu.attributed and "dedicated" in r.gpu.available for r in hidden)
+                total = sum(r.gpu.dedicated for r in hidden) if measured else None
+                out.append((f"{len(hidden)} small process{'es' if len(hidden) != 1 else ''} (hidden)",
+                            total, "press a to show all processes"))
+        attributed = s.attributed
+        if s.vram_used is not None and attributed is not None and s.vram_used - attributed > 32 << 20:
+            out.append(("unattributed (no owner)", s.vram_used - attributed,
+                        "VRAM used minus measured process memory; the counters name no process for it"))
+        return out
+
     def render_table(self, s: Snapshot) -> None:
         t = self.query_one("#procs", DataTable)
+        saved_scroll_x = float(t.scroll_x)
         rows = [r for snap in self.snapshots for r in self.visible_rows(snap)] if len(self.snapshots) > 1 else self.visible_rows(s)
         if len(self.snapshots) > 1:
             rows = [r for r in rows if not (
                 self._row_snapshots[r.key].backend == "wsl" and not r.host and r.gpu_index != 0)]
-        if len(self.snapshots) > 1 and not any(snap.backend == "wsl" for snap in self.snapshots):
-            rows.sort(key=self.sorts[self.sort_idx][1])
+        if len(self.snapshots) > 1 and (self.sorts[self.sort_idx][0] != "VRAM"
+                                       or not any(snap.backend == "wsl" for snap in self.snapshots)):
+            rows = self._sorted_rows(rows, s)
         keep = self.selected_key
+        sort_name = self.sorts[self.sort_idx][0]
+        if [str(key.value) for key in t.columns] != self._table_columns():
+            self._set_columns(t, sort_name)  # GPU column appeared or disappeared
+        elif sort_name != self._shown_sort:
+            self._mark_sort_column(t, sort_name)
+        self._shown_sort = sort_name
         t.clear()
 
         def pct(v: float | None) -> Text:
@@ -1191,10 +1425,12 @@ class GpuTaskManager(App):
             engines = has_engine_counters(s, r)
             split = engines and s.backend != "metal"  # Metal reports one GPU time, no per-engine split
             shared = Text(gb(r.gpu.shared) if has_shared_counters(s, r) and r.gpu.shared >= 1 << 20 else "", justify="right",
-                         style="bold red" if r.gpu.shared >= 256 << 20 and r.kind in ("LLM", "AI") and s.shared_is_spill
+                         style="bold red" if r.gpu.shared >= 256 << 20 and r.kind in ("LLM", "AI", "AI+video") and s.shared_is_spill
+                         and s.vram_pressure
                          else "yellow")
             paged = Text(gb(r.gpu.paged_out) if wddm and r.gpu.paged_out >= 1 << 20 else "", justify="right", style="grey62")
-            if (wddm or (s.backend == "drm" and not r.host)) and "shared" not in r.gpu.available:
+            if ((wddm or (s.backend == "drm" and not r.host)) and "shared" not in r.gpu.available
+                    and not unified_platform(s)):
                 shared = Text("n/a", justify="right", style="grey62")
             if wddm and not r.gpu.paged_available:
                 paged = Text("n/a", justify="right", style="grey62")
@@ -1209,7 +1445,7 @@ class GpuTaskManager(App):
             t.add_row(
                 Text(r.pid_label, justify="right", style="grey62" if r.host else ""),
                 Text(r.name),
-                Text(r.kind, style=KIND_STYLE.get(r.kind, "")),
+                kind_label(r.kind),
                 Text(" ".join(r.detail.runtimes[:3]), style="grey70"),
                 Text(vram_label(r.gpu), justify="right", style="bold" if r.gpu.attributed else "grey62"), shared, paged,
                 pct(r.gpu.gpu_pct if engines else None),
@@ -1222,11 +1458,25 @@ class GpuTaskManager(App):
                   if len(self.snapshots) > 1 else []),
                 key=r.key,
             )
+        multi = len(self.snapshots) > 1
+        for index, snap in enumerate(self.snapshots if multi else [s]):
+            for n, (name, size, note) in enumerate(self.summary_rows(snap)):
+                t.add_row(
+                    Text(""), Text(name, style="grey62"), Text(""), Text(""),
+                    Text(gb(size) if size is not None else "N/A", justify="right", style="grey62"), *[Text("")] * 6,
+                    *([Text("")] * 2 if self.system else []),
+                    Text(note, style="grey50", overflow="ellipsis", no_wrap=True),
+                    *([Text(str(index))] if multi else []),
+                    key=f"~summary-{index}-{n}",  # no ":" so selected_pid never reads a PID from it
+                )
         if keep is not None:
             try:
                 t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
             except Exception:
                 pass
+        if saved_scroll_x:
+            # DataTable.clear() resets the horizontal scroll; keep a narrow/zoomed view in place.
+            t.scroll_to(x=min(saved_scroll_x, float(t.max_scroll_x)), y=None, animate=False, force=True)
         t.border_subtitle = f"sort: {self.sorts[self.sort_idx][0]}  ·  {'all' if self.show_all else 'top'} processes"
         if s.backend == "wsl" and not any(not r.host for r in s.procs):
             t.border_subtitle = WSL_EMPTY
@@ -1243,9 +1493,10 @@ class GpuTaskManager(App):
             panel.update(Text("Select a process (↑/↓) to see what's inside its GPU memory.  Press ? to learn what's knowable.", style="grey62"))
             return
         where = {"windows": "Windows PID ", "outside": "host PID ", "nvml": "host PID ", "config": "config endpoint #"}.get(r.origin, "") if r.host else ""
-        panel.border_title = f"{r.name} ({where}{r.pid}) - {r.kind}"
+        title = f"{r.name} ({where}{r.pid}) - {r.kind}"
         if r.gpu_index is not None:
-            panel.border_title += " - GPU unknown" if s.backend == "wsl" and not r.host else f" - GPU {r.gpu_index}"
+            title += " - GPU unknown" if s.backend == "wsl" and not r.host else f" - GPU {r.gpu_index}"
+        panel.border_title = escape(title)
         out: list = []
         e = r.gpu.engines
         wddm = has_wddm_counters(s, r)
@@ -1255,16 +1506,24 @@ class GpuTaskManager(App):
             paged_text = ("   compressed ", swapped)
         else:
             paged_text = ("   paged(est) ", gb(r.gpu.paged_out) if wddm and r.gpu.paged_available else "n/a")
-        hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   shared(RAM) ",
-                            (gb(r.gpu.shared) if has_shared_counters(s, r) else "n/a",
-                             "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill else ""),
-                            paged_text[0], paged_text[1],
-                            "   engines ", engines if has_engine_counters(s, r) else "n/a")
+        if unified_platform(s):  # unified memory: no separate shared or paged bucket exists
+            hdr = Text.assemble(("GPU mem ", "bold"), (vram_label(r.gpu), "bold"),
+                                "   engines ", engines if has_engine_counters(s, r) else "n/a")
+        else:
+            hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   shared(RAM) ",
+                                (gb(r.gpu.shared) if has_shared_counters(s, r) else "n/a",
+                                 "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill and s.vram_pressure
+                                 else ""),
+                                paged_text[0], paged_text[1],
+                                "   engines ", engines if has_engine_counters(s, r) else "n/a")
         if r.detail.runtimes:
             hdr.append("   runtime ", style="grey62")
             hdr.append(" ".join(r.detail.runtimes), style="cyan")
         out.append(hdr)
         diag_notes: list = []
+        if line := numa_line(s, r):
+            out.append(Text(line))
+            out.append(Text(numa_note(s), style="grey62"))
         if s.backend == "nvml" and r.gpu.engine_reason:
             diag_notes.append(Text(r.gpu.engine_reason, style="grey62"))
         if wddm_fallback_note(r.gpu):
@@ -1274,6 +1533,9 @@ class GpuTaskManager(App):
         if not r.host and not r.gpu.attributed:
             if r.gpu.inferred is not None:
                 diag_notes.append(Text(inferred_note(r.gpu), style="grey62"))
+            elif s.backend == "drm" and r.gpu.mapped_estimate is not None:
+                diag_notes.append(Text(drm_note(r.gpu), style="grey62"))
+                diag_notes.append(Text(MAPPED_NOTE, style="grey62"))
             elif s.wsl_split:
                 diag_notes.append(Text(f"No per-process VRAM: {s.wsl_split}.", style="grey62"))
             elif s.backend == "drm":
@@ -1333,23 +1595,30 @@ class GpuTaskManager(App):
                     legend.append(f"{x.label} {gb(x.bytes)}", style="bold" if x.exact else "")
                     legend.append("  ")
                 out.append(legend)
+            if offload_line := offload_text(v.offload):
+                out.append(Text(offload_line, style="cyan"))
             if v.log:
                 out.append(Text(LOG_HISTORY_LABEL, style="green"))
                 out.append(Text("\n".join(log_buffer_text(record, r.detail.create_time) for record in v.log)))
             if v.models:
                 mt = Table(box=None, padding=(0, 1), show_edge=False, header_style="bold grey70")
-                for col in ("", "model", "arch", "params", "quant", "layers", "train ctx", "on GPU (est)", "evidence", "file"):
+                weight_col = ("model estimate" if v.placement_unknown else
+                              "all GPUs (est)" if v.spread else "on GPU (est)")
+                for col in ("", "model", "arch", "params", "quant", "layers", "train ctx", weight_col, "evidence", "file"):
                     mt.add_column(col)
                 for i, g in enumerate(v.models):
                     f = v.files[i] if i < len(v.files) else None
-                    mt.add_row(Text(v.kind_label(i), style="magenta"), v.label(i), g.arch, g.params_label, g.quant,
+                    mt.add_row(Text(v.kind_label(i), style="magenta"), Text(str(v.label(i))), Text(g.arch),
+                               Text(g.params_label), Text(g.quant),
                                str(g.n_layers or ""), f"{g.ctx_train:,}" if g.ctx_train else "",
                                gb(g.gpu_weight_bytes()), Text(f.evidence if f else "", style="green"),
-                               Text(os.path.basename(g.path), style="grey50", overflow="ellipsis"))
+                               Text(v.file_label(i), style="grey50", overflow="ellipsis"))
                 out.append(mt)
             for f in v.other_files:
                 kind = f", {f.kind_label}" if f.kind_label else ""
                 out.append(Text(f"file: {f.store_name or f.path}  ({gb(f.size)}, {f.evidence}{kind})", style="grey62"))
+            for label in r.detail.launch_labels():
+                out.append(Text(f"launch arg: {label}", style="grey62"))
             if v.server:
                 sv = v.server
                 st = Text.assemble(("server ", "bold"), (f"{sv.kind} {sv.url}", "cyan"))
@@ -1387,6 +1656,8 @@ class GpuTaskManager(App):
             for m in r.detail.models:
                 kind = f", {m.kind_label}" if m.kind_label else ""
                 out.append(Text(f"file: {m.store_name or m.path}  ({gb(m.size)}, {m.evidence}{kind})", style="magenta"))
+            for label in r.detail.launch_labels():
+                out.append(Text(f"launch arg: {label}", style="grey62"))
             if r.detail.candidates:
                 out.append(Text("No mapped model file was observed. Some runtimes read then close model files. "
                                 "Installed candidates (not proven loaded):", style="grey70"))
@@ -1408,10 +1679,28 @@ class GpuTaskManager(App):
             self.selected_key = str(event.row_key.value)
             self.render_inspector()
 
-    def action_cycle_sort(self) -> None:
-        self.sort_idx = (self.sort_idx + 1) % len(self.sorts)
+    def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        """Clicking a column label sorts by that column."""
+        column = str(event.column_key.value)
+        sort_name = next((name for name, col in self.SORT_COLUMNS.items() if col == column), None)
+        names = [name for name, _ in self.sorts]
+        if sort_name is None or sort_name not in names:
+            return
+        index = names.index(sort_name)
+        if index == self.sort_idx:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_idx = index
+            self.sort_reverse = False
         if self.snap:
             self.render_table(self.snap)
+
+    def action_cycle_sort(self) -> None:
+        self.sort_idx = (self.sort_idx + 1) % len(self.sorts)
+        self.sort_reverse = False
+        if self.snap:
+            self.render_table(self.snap)
+            self._scroll_sort_into_view()
 
     @property
     def available_charts(self) -> list[int]:
@@ -1426,7 +1715,7 @@ class GpuTaskManager(App):
         self.query_one("#chart-mode", Select).value = nxt
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "chart-mode" and isinstance(event.value, int):
+        if self.is_running and event.select.id == "chart-mode" and isinstance(event.value, int):
             self.chart_idx = event.value
             self.render_charts()
 

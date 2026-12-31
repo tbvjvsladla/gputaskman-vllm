@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from .telemetry import DeviceTelemetry as NvDevice
 
 try:
@@ -10,11 +12,24 @@ except ImportError:  # pragma: no cover
     N = None
 
 
+def _valid_bytes(v) -> int | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        if not math.isfinite(v) or v < 0 or v >= (1 << 63):
+            return None
+    except OverflowError:
+        return None
+    return int(v)
+
+
 def format_metric(value: float | int | None, spec: str = "", unit: str = "") -> str:
     """Format a device metric for display. Values with no explicit format spec render as integers: NVML
     utilization is already integer, and Intel's PMU-derived utilization (a float) shows as '98%' rather
     than a full-precision fraction. Explicit specs ('.0f', '.1f') and the JSON data path are unaffected."""
     if value is None:
+        return "N/A"
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
         return "N/A"
     if not spec and isinstance(value, float) and not value.is_integer():
         value = round(value)
@@ -99,7 +114,8 @@ class Nvml:
             self.close()  # next low-frequency refresh retries driver initialization
             return
         self.driver = _try(N.nvmlSystemGetDriverVersion, default="") or ""
-        cv = _try(N.nvmlSystemGetCudaDriverVersion_v2) or _try(N.nvmlSystemGetCudaDriverVersion)
+        v2_cuda = getattr(N, "nvmlSystemGetCudaDriverVersion_v2", None)
+        cv = (_try(v2_cuda) if v2_cuda is not None else None) or _try(N.nvmlSystemGetCudaDriverVersion)
         if cv:
             self.cuda_version = f"{cv // 1000}.{(cv % 1000) // 10}"
 
@@ -134,11 +150,13 @@ class Nvml:
             dm = self._read(N.nvmlDeviceGetDriverModel, h)
             if dm:
                 d.driver_model = {0: "WDDM", 1: "TCC", 2: "MCDM"}.get(dm[0], str(dm[0]))
-            mem = self._read(N.nvmlDeviceGetMemoryInfo, h, N.nvmlMemory_v2) or self._read(N.nvmlDeviceGetMemoryInfo, h)
+            mem_v2 = getattr(N, "nvmlMemory_v2", None)
+            mem = (self._read(N.nvmlDeviceGetMemoryInfo, h, mem_v2) if mem_v2 is not None else None) or self._read(N.nvmlDeviceGetMemoryInfo, h)
             if mem is not None:
-                d.mem_total, d.mem_used = mem.total, mem.used
-                d.mem_reserved = getattr(mem, "reserved", None)
-                d.mem_free = getattr(mem, "free", None)
+                d.mem_total = _valid_bytes(getattr(mem, "total", None))
+                d.mem_used = _valid_bytes(getattr(mem, "used", None))
+                d.mem_reserved = _valid_bytes(getattr(mem, "reserved", None))
+                d.mem_free = _valid_bytes(getattr(mem, "free", None))
             u = self._read(N.nvmlDeviceGetUtilizationRates, h)
             if u is not None:
                 d.util_gpu, d.util_mem = u.gpu, u.memory
@@ -161,9 +179,11 @@ class Nvml:
             d.pcie_tx_kbs = self._read(N.nvmlDeviceGetPcieThroughput, h, N.NVML_PCIE_UTIL_TX_BYTES)
             d.pcie_gen = self._read(N.nvmlDeviceGetCurrPcieLinkGeneration, h)
             d.pcie_width = self._read(N.nvmlDeviceGetCurrPcieLinkWidth, h)
-            reasons = self._read(N.nvmlDeviceGetCurrentClocksEventReasons, h)
+            event_reasons_fn = getattr(N, "nvmlDeviceGetCurrentClocksEventReasons", None)
+            reasons = self._read(event_reasons_fn, h) if event_reasons_fn is not None else None
             if reasons is None:
-                reasons = self._read(N.nvmlDeviceGetCurrentClocksThrottleReasons, h)
+                throttle_reasons_fn = getattr(N, "nvmlDeviceGetCurrentClocksThrottleReasons", None)
+                reasons = self._read(throttle_reasons_fn, h) if throttle_reasons_fn is not None else None
             if reasons:
                 d.throttle = [n for bit, n in _THROTTLE.items() if reasons & bit]
             cc = self._read(N.nvmlDeviceGetCudaComputeCapability, h)
@@ -176,6 +196,21 @@ class Nvml:
                 continue
             out.append(d)
         return out
+
+    def c2c_enabled(self, device: NvDevice) -> bool | None:
+        """Query only the selected device, using the NVML index from this sample, never the UI index."""
+        query = getattr(N, "nvmlDeviceGetC2cModeInfoV", None)
+        if _unsafe or query is None or not device.pci_bus or device.pci_bus in LOST:
+            return None
+        for index, handle in self.handles:
+            if index == device.index:
+                self._faulted = False
+                flag = getattr(self._read(query, handle), "isC2cEnabled", None)
+                if self._faulted:
+                    LOST.add(device.pci_bus)
+                    mark_unsafe()
+                return bool(flag) if flag in (0, 1) else None
+        return None
 
     def close(self) -> None:
         if self.ok:

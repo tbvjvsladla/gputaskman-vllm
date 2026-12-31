@@ -26,7 +26,9 @@ from gputaskman.host import HostProc, HostSample
 from gputaskman.host import to_dict as host_to_dict
 from gputaskman.pdh import ProcGpu
 from gputaskman.procinfo import MappedModel, ProcDetail
+from gputaskman.replay import Playback, load_recording
 from gputaskman.report import dump, to_dict, to_json_dict
+from gputaskman.summary import load as load_summary
 
 GiB = 1 << 30
 
@@ -390,7 +392,7 @@ class CliTests(FileTestCase):
         calls = self.calls
 
         @contextlib.contextmanager
-        def source(gpu, *, host, system):
+        def source(gpu, *, host, system, vllm_endpoints=None):
             calls.append((gpu, host, system))
             if fail is not None:
                 raise fail
@@ -531,11 +533,532 @@ class CliTests(FileTestCase):
 
     def test_help_finds_record_from_the_main_command(self):
         for argv, expected in ((["gputaskman", "--help"], "gputaskman record -o FILE"),
-                               (["gputaskman", "record", "--help"], "--duration")):
+                               (["gputaskman", "record", "--help"], "--duration"),
+                               (["gtm", "record", "--help"], "--vram-above-gib")):
             out = io.StringIO()
             with patch("sys.argv", argv), contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
                 main()
             self.assertIn(expected, out.getvalue())
+            if argv[-1] == "--help" and "record" in argv:
+                text = " ".join(out.getvalue().split())
+                self.assertIn("--before", text)
+                self.assertIn("--after", text)
+                self.assertIn("64 MiB", text)
+                self.assertIn("warns once", text)
+                self.assertIn("not created or changed until a trigger", text)
+                self.assertIn("wait counts toward this limit", text)
+
+
+class CaptureCliTests(FileTestCase):
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock()
+        self.clock.now = 1_700_000_000.0
+        self.calls = []
+        self.samples = 0
+        self.interrupt_at = None
+        self.series = []
+        self.on_sample = None
+
+    def fake_source(self, fail=None):
+        calls = self.calls
+
+        @contextlib.contextmanager
+        def source(gpu, *, host, system, vllm_endpoints=None):
+            calls.append((gpu, host, system))
+            if fail is not None:
+                raise fail
+
+            def sample():
+                self.samples += 1
+                if self.samples == self.interrupt_at:
+                    raise KeyboardInterrupt
+                if self.samples > 40:
+                    raise AssertionError("the recording ran on past what the test asked for")
+                if self.on_sample is not None:
+                    self.on_sample(self.samples)
+                used, taken = self.series[self.samples - 1]
+                return to_json_dict(snapshot(taken=taken, used=used))
+
+            yield sample
+
+        return patch("gputaskman.record.source", source)
+
+    def refused(self):
+        return self.fake_source(fail=AssertionError("a recording started for input that must be refused"))
+
+    def fill(self, used_gib, start=1_700_000_000.0):
+        self.series = []
+        for i, gib in enumerate(used_gib):
+            used = None if gib is None else int(gib * GiB) if gib == int(gib) else gib * GiB
+            self.series.append((used, start + i))
+
+    def run_cli(self, *args, fail=None, prog="gputaskman") -> str:
+        err = io.StringIO()
+        with self.fake_source(fail), patch("sys.argv", [prog, "record", *args]), \
+                patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                contextlib.redirect_stderr(err):
+            main()
+        return err.getvalue()
+
+    def lines(self) -> list[str]:
+        return self.content().decode("utf-8").splitlines()
+
+    def records(self) -> list[dict]:
+        return [json.loads(line) for line in self.lines()]
+
+    def test_ordinary_record_still_streams_without_the_trigger_flag(self):
+        self.fill([10, 10])
+        err = self.run_cli("-o", self.path, "--duration", "0.5")
+        self.assertEqual(len(self.lines()), 1)
+        self.assertTrue(os.path.exists(self.path))
+        self.assertIn("Recording GPU 0 every 1 s for 0.5 s", err)
+        self.assertIn("Recorded 1 sample(s)", err)
+
+    def test_a_never_triggered_run_leaves_a_missing_destination_absent(self):
+        self.fill([9, 10, 11, 14])
+        err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--duration", "4")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertIn("No sample rose above 14 GiB", err)
+        self.assertNotIn("Recorded ", err)
+
+    def test_a_never_triggered_run_leaves_an_existing_incomplete_file_unchanged(self):
+        original = b'{"taken":0.5}\n{"taken"'
+        with open(self.path, "wb") as f:
+            f.write(original)
+        self.fill([9, 10, 14])
+        self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "60", "--after", "30",
+                     "--duration", "3")
+        self.assertEqual(self.content(), original)
+
+    def test_a_triggered_run_appends_and_recovers_a_cut_last_line(self):
+        with open(self.path, "wb") as f:
+            f.write(b'{"taken":0.5}\n{"taken"')
+        self.fill([9, 15, 12])
+        self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "60", "--after", "1",
+                     "--duration", "5")
+        lines = self.lines()
+        self.assertEqual(lines[:2], ['{"taken":0.5}', '{"taken"'])
+        rows = [json.loads(line) for line in lines[2:]]
+        self.assertEqual([row["taken"] for row in rows], [1_700_000_000.0, 1_700_000_001.0, 1_700_000_002.0])
+        self.assertEqual([row["vram_used"] for row in rows], [9 * GiB, 15 * GiB, 12 * GiB])
+
+    def test_the_trigger_is_flushed_before_the_post_window_finishes(self):
+        seen = []
+
+        def watch(n):
+            if n == 3 and os.path.exists(self.path):
+                seen.append(self.content())
+
+        self.fill([9, 15, 12, 11])
+        self.on_sample = watch
+        self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "60", "--after", "2",
+                     "--duration", "6")
+        self.assertTrue(seen)
+        flushed = seen[0].decode("utf-8").splitlines()
+        self.assertEqual([json.loads(line)["vram_used"] for line in flushed], [9 * GiB, 15 * GiB])
+        self.assertEqual([row["vram_used"] for row in self.records()], [9 * GiB, 15 * GiB, 12 * GiB, 11 * GiB])
+
+    def test_emitted_lines_are_ordinary_snapshots_that_offline_tools_can_read(self):
+        used = [9, 10, 15, 16, 12]
+        self.fill(used)
+        self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "2", "--after", "2",
+                     "--duration", "8")
+        rows = self.records()
+        expected = [to_json_dict(snapshot(taken=1_700_000_000.0 + i, used=int(g * GiB)))
+                    for i, g in enumerate(used)]
+        self.assertEqual(rows, expected)
+        samples, skipped = load_summary(self.path)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(len(samples), 5)
+        self.assertEqual([s["taken"] for s in samples], [row["taken"] for row in rows])
+        recording = load_recording(self.path)
+        try:
+            self.assertEqual(recording.count, 5)
+            play = Playback(recording.count, recording.taken, timed=True)
+            self.assertEqual(play.count, 5)
+            peak = max(recording.snapshot(i)["vram_used"] for i in range(recording.count))
+            self.assertEqual(peak, 16 * GiB)
+        finally:
+            recording.close()
+        out = io.StringIO()
+        with patch("sys.argv", ["gputaskman", "summary", self.path, "--vram-growth", "--json"]), \
+                contextlib.redirect_stdout(out):
+            main()
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["runs"][0]["samples"], 5)
+        self.assertIn("vram_growth", payload["runs"][0])
+
+    def test_zero_threshold_and_zero_windows(self):
+        self.fill([0, 1, 2])
+        self.run_cli("-o", self.path, "--vram-above-gib", "0", "--before", "0", "--after", "0",
+                     "--duration", "4")
+        self.assertEqual([row["vram_used"] for row in self.records()], [1 * GiB])
+
+    def test_a_duration_shorter_than_the_wait_writes_nothing(self):
+        self.fill([9, 10, 11, 15])
+        err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--duration", "2")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertIn("left unchanged", err)
+        self.assertEqual(self.samples, 2)
+
+    def test_duration_can_cut_the_post_window_short(self):
+        self.fill([15, 12, 11, 10, 9])
+        err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "0", "--after", "30",
+                           "--duration", "3")
+        self.assertEqual(len(self.records()), 3)
+        self.assertIn("post-trigger window finished", err)
+        self.assertIn("Recorded 3 sample(s)", err)
+
+    def test_an_interval_longer_than_the_remaining_window_does_not_sleep_past_it(self):
+        self.fill([15, 12])
+        err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "0", "--after", "30",
+                           "--interval", "40", "--duration", "50")
+        self.assertEqual(len(self.records()), 1)
+        self.assertNotIn("post-trigger window finished", err)
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_ctrl_c_while_waiting_discards_the_buffer(self):
+        self.fill([9, 10, 11])
+        self.interrupt_at = 2
+        err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--duration", "10")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertIn("Stopped before any sample rose above 14 GiB", err)
+        self.assertIn("left unchanged", err)
+        self.assertNotIn("Recorded 0 sample(s)", err)
+        self.assertNotIn("Recorded ", err)
+
+    def test_ctrl_c_after_the_trigger_keeps_written_lines(self):
+        self.fill([9, 15, 12, 11])
+        self.interrupt_at = 4
+        err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "60", "--after", "30",
+                           "--duration", "10")
+        self.assertEqual([row["vram_used"] for row in self.records()], [9 * GiB, 15 * GiB, 12 * GiB])
+        self.assertIn("post-trigger window finished", err)
+        self.assertIn("Recorded 3 sample(s)", err)
+
+    def test_an_interrupted_sample_writes_nothing_for_it(self):
+        self.fill([9, 15, 12])
+        self.interrupt_at = 3
+        self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "60", "--after", "30",
+                     "--duration", "10")
+        self.assertEqual([row["vram_used"] for row in self.records()], [9 * GiB, 15 * GiB])
+
+    def test_an_unwritable_destination_is_discovered_at_trigger_time(self):
+        self.fill([15])
+        err = io.StringIO()
+        with self.fake_source(), patch("sys.argv", [
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14", "--duration", "2",
+        ]), patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", side_effect=OSError(errno.EACCES, "Permission denied")), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            main()
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("recording to", err.getvalue())
+        self.assertIn("Permission denied", err.getvalue())
+        self.assertNotIn("Recorded ", err.getvalue())
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_plainly_unwritable_destination_is_refused_before_collecting(self):
+        missing_parent = os.path.join(self.dir.name, "missing", "out.jsonl")
+        not_a_folder = os.path.join(self.dir.name, "not-a-folder")
+        with open(not_a_folder, "w", encoding="utf-8") as f:
+            f.write("keep")
+        folder = os.path.join(self.dir.name, "folder")
+        os.mkdir(folder)
+        folder_mtime = os.stat(folder).st_mtime_ns
+        cases = {
+            "missing parent": missing_parent,
+            "parent is not a folder": os.path.join(not_a_folder, "out.jsonl"),
+            "destination is a folder": folder,
+        }
+        for name, path in cases.items():
+            with self.subTest(name):
+                self.calls.clear()
+                err = io.StringIO()
+                with self.refused(), patch("sys.argv", [
+                    "gputaskman", "record", "-o", path, "--vram-above-gib", "14", "--duration", "2",
+                ]), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                    main()
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn(f"cannot write {path}", err.getvalue())
+                self.assertEqual(self.calls, [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "missing")))
+        with open(not_a_folder, encoding="utf-8") as kept:
+            self.assertEqual(kept.read(), "keep")
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(os.stat(folder).st_mtime_ns, folder_mtime)
+
+    def test_an_empty_capture_destination_is_refused_before_collecting(self):
+        ordinary = io.StringIO()
+        with patch("sys.argv", ["gputaskman", "record", "-o", "", "--duration", "0.5"]), \
+                contextlib.redirect_stderr(ordinary), self.assertRaises(SystemExit) as stop:
+            main()
+        self.assertEqual(stop.exception.code, 2)
+        err = io.StringIO()
+        with self.refused(), patch("sys.argv", [
+            "gputaskman", "record", "-o", "", "--vram-above-gib", "14", "--duration", "2",
+        ]), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            main()
+        self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(err.getvalue().splitlines()[-1], ordinary.getvalue().splitlines()[-1])
+        self.assertEqual(self.calls, [])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes need os.mkfifo")
+    def test_a_named_pipe_capture_destination_is_refused_before_collecting(self):
+        fifo = os.path.join(self.dir.name, "pipe")
+        os.mkfifo(fifo)
+        before = os.stat(fifo)
+        err = io.StringIO()
+        with self.refused(), patch("sys.argv", [
+            "gputaskman", "record", "-o", fifo, "--vram-above-gib", "14", "--duration", "2",
+        ]), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            main()
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn(f"cannot write {fifo}", err.getvalue())
+        self.assertEqual(self.calls, [])
+        after = os.stat(fifo)
+        self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(after.st_mode, before.st_mode)
+
+    def test_a_windows_pipe_capture_destination_is_refused_before_collecting(self):
+        paths = (
+            r"\\.\pipe\gtm-capture",
+            r"\\?\pipe\gtm-capture",
+            "//./pipe/gtm-capture",
+            "//?/pipe/gtm-capture",
+            r"\\.\PIPE\Gtm-Capture",
+            r"\\?\Pipe\Gtm-Capture",
+            r"\\./pipe\gtm-capture",
+            r"\\?\pipe",
+        )
+        for path in paths:
+            with self.subTest(path):
+                self.calls.clear()
+                existed = os.path.exists(path)
+                err = io.StringIO()
+                with self.refused(), patch("sys.argv", [
+                    "gputaskman", "record", "-o", path, "--vram-above-gib", "14", "--duration", "2",
+                ]), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                    main()
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn(f"cannot write {path}", err.getvalue())
+                self.assertEqual(self.calls, [])
+                self.assertEqual(os.path.exists(path), existed)
+
+    def test_extended_and_unc_capture_paths_are_not_treated_as_windows_pipes(self):
+        for path in (r"\\?\C:\Temp\spike.jsonl", r"//?/C:/Temp/spike.jsonl",
+                     r"\\localhost\C$\spike.jsonl", r"\\.\C:\Temp\spike.jsonl",
+                     r"\\.\pipeline\out.jsonl"):
+            with self.subTest(path):
+                self.assertFalse(record.windows_pipe_path(path))
+
+    def test_the_up_front_destination_check_does_not_create_or_touch_a_good_path(self):
+        original = b'{"taken":0.5}\n{"taken"'
+        with open(self.path, "wb") as f:
+            f.write(original)
+        before = os.stat(self.path)
+        self.fill([9, 10, 14])
+        self.run_cli("-o", self.path, "--vram-above-gib", "14", "--duration", "3")
+        after = os.stat(self.path)
+        self.assertEqual(self.content(), original)
+        self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(after.st_size, before.st_size)
+        missing = os.path.join(self.dir.name, "still-missing.jsonl")
+        self.samples = 0
+        self.clock.now = 1_700_000_000.0
+        self.fill([9, 10, 14])
+        self.run_cli("-o", missing, "--vram-above-gib", "14", "--duration", "3")
+        self.assertFalse(os.path.exists(missing))
+
+    def test_interrupt_while_closing_after_a_trigger_reports_the_flushed_capture(self):
+        self.fill([15])
+        real_append = record.append_to
+
+        class InterruptClose:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def write(self, text):
+                return self.inner.write(text)
+
+            def flush(self):
+                return self.inner.flush()
+
+            def close(self):
+                self.inner.close()
+                raise KeyboardInterrupt
+
+        err = io.StringIO()
+        with self.fake_source(), patch("sys.argv", [
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14",
+            "--before", "0", "--after", "0", "--duration", "2",
+        ]), patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", lambda path: InterruptClose(real_append(path))), \
+                contextlib.redirect_stderr(err):
+            main()
+        self.assertEqual([row["vram_used"] for row in self.records()], [15 * GiB])
+        self.assertIn("Recorded 1 sample(s)", err.getvalue())
+        self.assertIn("post-trigger window finished", err.getvalue())
+        self.assertNotIn("left unchanged", err.getvalue())
+        self.assertNotIn("No sample rose above", err.getvalue())
+        self.assertNotIn("Stopped before any sample rose above", err.getvalue())
+
+    def test_interrupt_between_write_and_flush_counts_the_persisted_line(self):
+        self.fill([15])
+        real_append = record.append_to
+
+        class InterruptFlush:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def write(self, text):
+                return self.inner.write(text)
+
+            def flush(self):
+                raise KeyboardInterrupt
+
+            def close(self):
+                self.inner.flush()
+                self.inner.close()
+
+        err = io.StringIO()
+        with self.fake_source(), patch("sys.argv", [
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14",
+            "--before", "0", "--after", "0", "--duration", "2",
+        ]), patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", lambda path: InterruptFlush(real_append(path))), \
+                contextlib.redirect_stderr(err):
+            main()
+        self.assertEqual([row["vram_used"] for row in self.records()], [15 * GiB])
+        self.assertIn("Recorded 1 sample(s)", err.getvalue())
+        self.assertNotIn("Recorded 0 sample(s)", err.getvalue())
+        self.assertNotIn("Stopped before anything was written", err.getvalue())
+        self.assertNotIn("left unchanged", err.getvalue())
+
+    def test_interrupt_while_opening_at_the_trigger_writes_nothing(self):
+        self.fill([9, 15])
+        err = io.StringIO()
+        with self.fake_source(), patch("sys.argv", [
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14",
+            "--before", "60", "--after", "0", "--duration", "5",
+        ]), patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stderr(err):
+            main()
+        self.assertFalse(os.path.exists(self.path))
+        self.assertIn("Stopped before anything was written", err.getvalue())
+        self.assertNotIn("Recorded ", err.getvalue())
+        self.assertNotIn("post-trigger window finished", err.getvalue())
+        self.assertNotIn("left unchanged", err.getvalue())
+
+    def test_interrupt_during_history_drain_counts_flushed_lines(self):
+        self.fill([9, 15])
+        real_append = record.append_to
+
+        class InterruptSecondWrite:
+            def __init__(self, inner):
+                self.inner = inner
+                self.writes = 0
+
+            def write(self, text):
+                self.writes += 1
+                if self.writes == 2:
+                    raise KeyboardInterrupt
+                return self.inner.write(text)
+
+            def flush(self):
+                return self.inner.flush()
+
+            def close(self):
+                return self.inner.close()
+
+        err = io.StringIO()
+        with self.fake_source(), patch("sys.argv", [
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14",
+            "--before", "60", "--after", "0", "--duration", "5",
+        ]), patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", lambda path: InterruptSecondWrite(real_append(path))), \
+                contextlib.redirect_stderr(err):
+            main()
+        self.assertEqual([row["vram_used"] for row in self.records()], [9 * GiB])
+        self.assertIn("Recorded 1 sample(s)", err.getvalue())
+        self.assertNotIn("Recorded 0 sample(s)", err.getvalue())
+        self.assertIn("post-trigger window finished", err.getvalue())
+
+    def test_a_failed_flush_after_the_trigger_is_a_recording_error(self):
+        self.fill([15, 12])
+        output = MagicMock()
+        output.flush.side_effect = OSError(errno.ENOSPC, "No space left")
+        err = io.StringIO()
+        with self.fake_source(), patch("sys.argv", [
+            "gputaskman", "record", "-o", self.path, "--vram-above-gib", "14", "--after", "0",
+            "--duration", "3",
+        ]), patch("gputaskman.record.time.monotonic", self.clock), \
+                patch("gputaskman.record.time.sleep", self.clock.sleep), \
+                patch("gputaskman.record.append_to", return_value=output), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            main()
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("No space left", err.getvalue())
+        self.assertNotIn("Recorded ", err.getvalue())
+        output.close.assert_called()
+
+    def test_the_first_sample_can_trigger_through_gtm(self):
+        self.fill([15, 12, 11])
+        err = self.run_cli("-o", self.path, "--vram-above-gib", "14", "--before", "60", "--after", "1",
+                           "--duration", "5", prog="gtm")
+        self.assertEqual([row["vram_used"] for row in self.records()], [15 * GiB, 12 * GiB])
+        self.assertIn("Recorded 2 sample(s)", err)
+
+    def test_bad_trigger_arguments_are_refused_before_collecting_or_opening_output(self):
+        cases = {
+            "--vram-above-gib -1": ["-o", self.path, "--vram-above-gib", "-1"],
+            "--vram-above-gib nan": ["-o", self.path, "--vram-above-gib", "nan"],
+            "--vram-above-gib inf": ["-o", self.path, "--vram-above-gib", "inf"],
+            "--vram-above-gib 1e300": ["-o", self.path, "--vram-above-gib", "1e300"],
+            "--before without trigger": ["-o", self.path, "--before", "60"],
+            "--after 0 without trigger": ["-o", self.path, "--after", "0"],
+            "--before -1": ["-o", self.path, "--vram-above-gib", "14", "--before", "-1"],
+            "--after nan": ["-o", self.path, "--vram-above-gib", "14", "--after", "nan"],
+            "--after inf": ["-o", self.path, "--vram-above-gib", "14", "--after", "inf"],
+        }
+        for name, args in cases.items():
+            with self.subTest(name):
+                self.calls.clear()
+                err = io.StringIO()
+                with self.refused(), patch("sys.argv", ["gputaskman", "record", *args]), \
+                        patch("gputaskman.collector.enumerate_adapters",
+                              side_effect=AssertionError("no GPU may be touched while refusing the arguments")), \
+                        contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                    main()
+                self.assertEqual(stop.exception.code, 2)
+                self.assertEqual(self.calls, [])
+                self.assertFalse(os.path.exists(self.path))
+
+    def test_compare_still_accepts_vram_above_gib(self):
+        def write(name, used):
+            path = os.path.join(self.dir.name, name)
+            with open(path, "w", encoding="utf-8") as f:
+                for i, gib in enumerate(used):
+                    f.write(json.dumps({"taken": 1_700_000_000.0 + i, "gpu": "RTX", "backend": "wddm",
+                                        "vram_used": gib * GiB, "processes": []}) + "\n")
+            return path
+
+        baseline = write("baseline.jsonl", [6, 7, 6])
+        candidate = write("candidate.jsonl", [6, 10, 6])
+        out = io.StringIO()
+        with patch("sys.argv", ["gputaskman", "compare", baseline, candidate, "--vram-above-gib", "8", "--json"]), \
+                contextlib.redirect_stdout(out):
+            main()
+        data = json.loads(out.getvalue())
+        self.assertEqual(data["threshold_bytes"], 8 * GiB)
 
 
 if __name__ == "__main__":

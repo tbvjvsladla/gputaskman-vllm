@@ -172,7 +172,9 @@ class SystemUiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(app.query("#system")), 0)
                 for column in ("RAM", "CPU%"):
                     self.assertNotIn(column, app.query_one("#procs").columns)
-                self.assertEqual(app.sorts, GpuTaskManager.SORTS)
+                self.assertEqual([k for k, c in app.query_one("#procs").columns.items() if c.label.style == "underline"], ["VRAM"])
+                self.assertEqual({app.SORT_COLUMNS[name] for name, _ in app.sorts},
+                                 set(app.query_one("#procs").columns))
                 self.assertIsNone(app._sample_host())
                 self.sampler.assert_not_called()
 
@@ -188,13 +190,21 @@ class SystemUiTests(unittest.IsolatedAsyncioTestCase):
             async with app.run_test(size=(140, 42)) as pilot:
                 app.apply_all([s], sample)
                 await pilot.pause()
-                for _ in GpuTaskManager.SORTS:
+                while app.sorts[app.sort_idx][0] != "RAM":
                     await pilot.press("s")
+                    await pilot.pause()
                 self.assertEqual(app.query_one("#procs").border_subtitle.split("  ·")[0], "sort: RAM")
+                self.assertEqual([k for k, c in app.query_one("#procs").columns.items() if c.label.style == "underline"], ["RAM"])
                 self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 20, 40, 30])
+                app.sort_reverse = True
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [40, 20, 10, 30])
                 await pilot.press("s")
+                await pilot.pause()
                 self.assertEqual(app.query_one("#procs").border_subtitle.split("  ·")[0], "sort: CPU%")
+                self.assertEqual([k for k, c in app.query_one("#procs").columns.items() if c.label.style == "underline"], ["CPU%"])
                 self.assertEqual([r.pid for r in app.visible_rows(s)], [10, 40, 30, 20])
+                app.sort_reverse = True
+                self.assertEqual([r.pid for r in app.visible_rows(s)], [40, 10, 30, 20])
 
     async def test_cpu_below_half_a_percent_is_blank_and_unknown_is_not(self):
         s = snapshot()
