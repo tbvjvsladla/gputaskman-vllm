@@ -158,6 +158,9 @@ def report(collector) -> dict:
            "integrated": card.integrated if card is not None else None,
            "dedicated_vram": getattr(adapter, "dedicated_vram", None),
            "shared_system": getattr(adapter, "shared_system", None)}
+    if collector.backend == "drm" and nv and nv.driver_model == "radeon":
+        # Legacy Radeon exposes neither counter. Adapter zeros are placeholders.
+        gpu["dedicated_vram"] = gpu["shared_system"] = None
     sources: dict = {}
     if card is not None:
         sources["drm_hwmon"] = device_hwmons(card.sysfs)

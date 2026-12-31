@@ -1,11 +1,14 @@
 """gputaskman --sensors: raw temperature-source capture for bug reports (hardware-independent)."""
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from gputaskman import cli
 from gputaskman.dxgi import Adapter
 from gputaskman.sensors import amdsmi_temps, cpu_hwmons, report
 from gputaskman.telemetry import DeviceTelemetry
@@ -30,6 +33,43 @@ class SensorsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+
+    def test_sensor_collection_uses_only_explicit_config(self):
+        path = os.path.join(self.tmp.name, "config.yaml")
+        write(path, "vllm:\n  endpoints:\n    - url: http://127.0.0.1:8001\n")
+        with (patch.dict(os.environ, GPUTASKMAN_CONFIG=path),
+              patch("gputaskman.collector.Collector") as collector,
+              patch("gputaskman.sensors.report", return_value={}),
+              patch("sys.stdout", new_callable=io.StringIO)):
+            with patch("sys.argv", ["gputaskman", "--sensors"]):
+                cli.main()
+            self.assertIsNone(collector.call_args.kwargs.get("config"))
+            with patch("sys.argv", ["gputaskman", "--sensors", "--config", path]):
+                cli.main()
+            config = collector.call_args.kwargs["config"]
+            self.assertEqual([ep.url for ep in config.vllm.endpoints], ["http://127.0.0.1:8001"])
+
+    def test_sensor_invalid_config_stops_before_collection(self):
+        path = os.path.join(self.tmp.name, "config.yaml")
+        write(path, "vllm: [")
+        with (patch("sys.argv", ["gputaskman", "--sensors", "--config", path]),
+              patch("sys.stderr", new_callable=io.StringIO),
+              patch("gputaskman.collector.Collector") as collector,
+              self.assertRaises(SystemExit) as error):
+            cli.main()
+        self.assertEqual(error.exception.code, 2)
+        collector.assert_not_called()
+
+    def test_sensor_legacy_radeon_memory_unknown_preserves_amdgpu_zero(self):
+        for driver, expected in (("radeon", None), ("amdgpu", 0)):
+            with self.subTest(driver=driver):
+                nv = DeviceTelemetry(index=0, driver_model=driver)
+                collector = SimpleNamespace(
+                    adapter=Adapter(1, "AMD Radeon", 0x1002, 0, 0, False), backend="drm",
+                    sample=lambda: SimpleNamespace(nv=nv, driver=driver, counter_status=""))
+                gpu = report(collector)["gpu"]
+                self.assertEqual(gpu["dedicated_vram"], expected)
+                self.assertEqual(gpu["shared_system"], expected)
 
     def test_hwmon_capture_keeps_values_and_read_errors(self):
         device = os.path.join(self.tmp.name, "device")

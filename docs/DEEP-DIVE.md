@@ -1771,7 +1771,10 @@ and after `gputaskman record`. For example:
 gputaskman --vllm-endpoint 1234=http://127.0.0.1:8000 --vllm-endpoint 5678=http://127.0.0.1:8001
 ```
 
-These are **user-supplied associations**. The monitor checks that the host PID is live and
+These are **user-supplied associations**. A container runtime can forward the published
+port, so the specified PID need not own the host listening socket. You provide the PID-to-port
+mapping explicitly. Automatic discovery never uses this mapping to infer socket ownership.
+The monitor checks that the host PID is live and
 that `/v1/models` advertises the model before reading `/metrics`. It uses keyless loopback
 GETs and requires a distinct PID and port for each mapping. The readings appear separately
 in the TUI and under `vllm_endpoints` in JSON and recordings. They describe the server's

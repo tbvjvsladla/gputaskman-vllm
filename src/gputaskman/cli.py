@@ -349,6 +349,13 @@ def main() -> None:
 
     _check_gpu(ap, args.gpu)
 
+    from .config import ConfigError, load_config
+
+    try:
+        config = load_config(args.config) if args.config is not None else None
+    except ConfigError as error:
+        ap.error(str(error))
+
     if args.sensors:
         import json
 
@@ -356,7 +363,7 @@ def main() -> None:
         from .sensors import report
 
         try:
-            c = Collector(args.gpu or 0, host=False)
+            c = Collector(args.gpu or 0, host=False, config=config)
         except ValueError as error:
             ap.error(str(error))
         try:
@@ -364,12 +371,6 @@ def main() -> None:
         finally:
             c.close()
         return
-    from .config import ConfigError, load_config
-
-    try:
-        config = load_config(args.config) if args.config is not None else None
-    except ConfigError as error:
-        ap.error(str(error))
 
     if args.once or args.json:
         from .collector import Collector
