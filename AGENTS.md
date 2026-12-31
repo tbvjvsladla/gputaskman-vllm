@@ -161,6 +161,9 @@ Intel i915 (an Arc A770 with resizable BAR plus a UHD 730) was validated by a co
 the maintainer. So was an NVIDIA P102-100 in TCC mode on Windows (detection, telemetry, and per-process
 VRAM matching `nvidia-smi`), and Windows 10 22H2 with an RTX 2080 SUPER (WDDM; a fixed 1 GiB D3D12
 allocation moved the adapter counter, `nvidia-smi`, and its own process row by that amount).
+This fork's configured-vLLM path was validated on a DGX Spark (GB10, driver 580.178.04, five servers including a
+two-stage vLLM-Omni TTS server) and an RTX 4090 on bare-metal Linux (driver 620.70.06, two servers), all in
+bridge-network Docker containers with vLLM 0.36. Host networking, tensor parallelism and multi-replica stages were not.
 Not yet validated on hardware: systems with two discrete GPUs, multi-GPU on Windows, Intel `xe` and Arc cards
 without resizable BAR, ARM Mali on `panfrost`/`panthor` (synthetic fixtures only), and GPU-backed WinML on Copilot+ PCs. Planned work is listed under **Next** in the
 README.

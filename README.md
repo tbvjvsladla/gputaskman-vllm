@@ -101,7 +101,7 @@ gputaskman-vllm --config usr_config/4090-single.yaml
 | 확인한 항목의 합계(profile) | 4.30 GB | 21.36 GB |
 | 장치 전체 사용량(Device VRAM) | 22.44 GB | 22.44 GB |
 
-API만 연결했을 때도 KV 캐시 할당량은 보였습니다. Docker 로그까지 읽자 가중치와 CUDA Graph에 쓴 메모리도 보였습니다. **21.36 GB는 확인한 항목의 합계**입니다. 이 화면에서는 서버와 GPU 프로세스를 연결하지 못해 `Process VRAM`이 `N/A`로 남았습니다. 장치 전체와의 차이를 이 서버의 사용량으로 간주하지 않습니다.
+API만 연결했을 때도 KV 캐시 할당량은 보였습니다. Docker 로그까지 읽자 가중치와 CUDA Graph에 쓴 메모리도 보였습니다. **21.36 GB는 확인한 항목의 합계**입니다. 이 화면을 찍은 0.1.0에서는 서버와 GPU 프로세스를 연결하지 못해 `Process VRAM`이 `N/A`로 남았습니다. 0.2.0부터는 `docker_container`를 적은 서버의 프로세스를 컨테이너의 cgroup으로 확인해 VRAM 합계를 `Σ`로 보여 줍니다. 장치 전체와의 차이를 이 서버의 사용량으로 간주하지 않습니다.
 
 ## 여러 서버
 
@@ -127,7 +127,9 @@ vllm:
 gputaskman-vllm --config usr_config/multi.yaml
 ```
 
-Docker가 포트를 전달하면 호스트에서 보이는 PID와 서버가 바로 연결되지 않을 수 있습니다. 이때 설정한 서버는 `C:1`, `C:2`, `C:3`처럼 별도 행에 나타납니다. 같은 서버의 PID 행과 설정 행을 더하면 메모리를 중복 계산할 수 있습니다.
+Docker가 포트를 전달하면 호스트에서 보이는 PID와 서버가 바로 연결되지 않을 수 있습니다. 이때 설정한 서버는 `C:1`, `C:2`, `C:3`처럼 별도 행에 나타납니다. 설정 행의 VRAM 앞에 붙은 `Σ`는 그 컨테이너에 속한 PID 행들의 합계라는 뜻입니다. 같은 메모리가 PID 행에 이미 있으므로 둘을 더하지 마세요. 화면의 전체 합계에는 한 번만 들어갑니다.
+
+합계는 같은 호스트의 Docker 컨테이너에서만 나옵니다. 컨테이너 ID나 GPU 프로세스의 cgroup을 확인하지 못했거나, 두 설정이 같은 컨테이너를 가리키면 `N/A`로 둡니다.
 
 ### 파일 로그와 인증이 필요한 서버
 
@@ -156,12 +158,49 @@ vllm:
 
 **KV Cache Used + KV Cache Unused = KV Cache Allocated**입니다. 사용률을 모르면 합계만 표시할 수 있습니다. 측정한 0은 `0 MB`, 확인할 수 없는 값은 `N/A`로 구분합니다.
 
+### KV 캐시가 없는 모델
+
+분류·라우팅·판단용 모델 중에는 KV 캐시를 만들지 않는 것이 있습니다. 이때 서버 설정에 `kv-cache-memory-bytes`를 적었더라도 vLLM은 그 메모리를 할당하지 않습니다. 0.2.0부터는 엔진이 KV 캐시를 만들지 않았다고 보고하면 `N/A`와 `the engine created no KV pool`을 표시하고, 설정값을 사용량으로 세지 않습니다.
+
+### 여러 단계로 나뉜 서버
+
+vLLM-Omni의 음성 합성 서버처럼 한 컨테이너가 여러 엔진(stage)을 실행하면 단계별 값과 서버 전체 값을 함께 보여 줍니다. 다음은 DGX Spark에서 Qwen3-TTS 1.7B를 실행한 예입니다.
+
+```text
+GPU Used: 7.08 GB  [NVML]
+Weights: 4.35 GB  [Init profile]
+KV Cache Allocated: 1.86 GB  [Init profile]  (1 of 2 stages reported)
+Running / Waiting: 0 / 0
+Stage 0 replica 0: weights 4.13 GB · KV 1.86 GB · KV usage 7.7% · running/waiting 1/0
+Stage 1 replica 0: weights 225 MB · KV N/A · KV usage 0.0% · running/waiting 0/1
+```
+
+- 가중치와 KV 할당량은 값을 보고한 단계의 합계입니다. 일부 단계만 보고했으면 `(1 of 2 stages reported)`처럼 표시합니다.
+- 서버의 `Running / Waiting`은 vLLM-Omni의 파이프라인 지표입니다. 요청 하나가 여러 단계를 거치므로 단계별 요청 수를 더하지 않습니다. 단계별 숫자는 vLLM이 보고한 그대로이며, 요청이 끝난 뒤에도 1로 남는 경우를 확인했습니다.
+- 컨테이너를 재시작해 로그에 여러 번의 기동이 남아 있으면 마지막 기동만 읽습니다.
+
 ### RAM과 VRAM 구분하기
 
 - **RTX 4090·5090**에서는 `Device VRAM`이 GPU 전용 메모리 사용량이고, `System`의 RAM은 운영체제가 보고한 시스템 메모리입니다. WSL에서는 프로세스별 수치가 제한될 수 있습니다.
 - **DGX Spark(GB10)**에서는 CPU와 GPU가 물리 메모리를 공유합니다. `Unified`와 `System`의 RAM은 집계 범위가 다르므로 둘을 더하지 마세요.
 
 YAML은 서버별 API와 로그를 연결해 **어느 모델이 메모리를 어디에 쓰는지** 파악하는 데 도움이 됩니다. 운영체제의 RAM 측정 정밀도나 드라이버가 제공하는 PID 정보는 그대로입니다.
+
+### 실제 장비에서 확인한 범위
+
+2026-12-31에 아래 서버 7개를 띄워 놓고, 대기 상태와 요청 처리 중에 화면의 값을 `nvidia-smi`의 PID별 사용량, vLLM 시작 로그, `/metrics` 원문과 비교했습니다(음성 인식 서버는 대기 상태만). 가중치와 KV 할당량은 단계마다 0.01 GiB 이내, VRAM은 1%와 32 MiB 중 큰 값 이내로 모두 일치했습니다.
+
+| 장비 | 모델 | 가중치 | KV 할당량 |
+| --- | --- | ---: | ---: |
+| DGX Spark(GB10), 드라이버 580.178.04 | Qwen3.5-4B (LLM) | 7.92 GB | 4.00 GB |
+| | Nemotron-3.5-Decision-8B (판단) | 15.94 GB | N/A(없음) |
+| | whisper-large-v3-turbo (음성 인식) | 1.51 GB | 512 MB |
+| | Qwen3-TTS-12Hz-1.7B (음성 합성, 2단계) | 4.35 GB | 1.86 GB |
+| | Qwen3-Embedding-0.6B (임베딩) | 1.12 GB | 1.00 GB |
+| RTX 4090, 드라이버 620.70.06 | granite-4.2-3b (LLM) | 6.85 GB | 4.00 GB |
+| | alibaba-modernbert-router (라우팅) | 297 MB | N/A(없음) |
+
+vLLM 0.36 계열의 Docker 컨테이너, bridge 네트워크, 단계마다 GPU 한 장인 구성입니다. `--network host`, 텐서 병렬(TP 2 이상), 여러 replica를 쓰는 다단계 서버는 확인하지 않았습니다.
 
 ## 화면 조작과 기록
 
@@ -195,7 +234,8 @@ gputaskman-vllm replay captures/run.jsonl
 | --- | --- |
 | KV 캐시는 보이는데 가중치가 `N/A` | `docker ps`의 이름을 YAML과 대조합니다. 아래 명령으로 시작 로그를 읽을 수 있는지 확인하세요. |
 | `[signature]`만 표시됨 | API와 연결할 프로세스를 특정하지 못했습니다. YAML로 서버를 지정하고 모델 이름이 있는 행을 선택하세요. |
-| `Process VRAM`이 `N/A` | PID가 확인되지 않은 상태입니다. 호스트에서 소유 관계를 확인한 경우에만 `match_pid`를 지정하세요. 재시작하면 PID가 바뀔 수 있습니다. |
+| 장비가 갑자기 재부팅된 뒤 다시 켠 컨테이너의 가중치가 `N/A` | Docker 로그 파일이 손상되면 `docker logs`가 재부팅 전에서 멈추고 새 시작 로그를 돌려주지 않습니다. `journalctl -u docker`에 `Error decoding log file`이 있으면 컨테이너를 새로 만들어야 합니다. 이전 기동의 값을 대신 보여 주지 않습니다. |
+| `Process VRAM`이 `N/A` | PID가 확인되지 않은 상태입니다. Docker 서버라면 `docker_container`를 적고 `docker inspect <이름>`이 같은 계정에서 되는지 확인하세요. Docker가 아니면 호스트에서 소유 관계를 확인한 경우에만 `match_pid`를 지정하세요. 재시작하면 PID가 바뀔 수 있습니다. |
 | `Activation Peak`가 `N/A` | 시작 로그에 해당 값이 있는지 확인하세요. vLLM 버전에 따라 서버를 시작할 때 `VLLM_LOGGING_LEVEL=DEBUG`가 필요합니다. |
 | 모델명은 보이는데 캐시 사용률이 `N/A` | 해당 서버가 `/metrics`에 캐시 지표를 제공하는지 확인하세요. |
 
@@ -222,6 +262,6 @@ uv run --locked python -B tools/live_e2e_vllm.py --self-check
 
 ## 원본 프로젝트와 라이선스
 
-[gputaskman](https://github.com/shanselman/gputaskman)의 v0.9.0 기반 커밋 `f098950`에서 vLLM 메모리 분석, 서버별 YAML 설정, 화면 배치를 확장한 포크입니다. 버전은 원본 버전 뒤에 `+vllm.<major>.<minor>.<patch>`를 붙입니다. 현재 버전은 `0.9.0+vllm.0.1.0`입니다.
+[gputaskman](https://github.com/shanselman/gputaskman)의 v0.9.0 기반 커밋 `f098950`에서 vLLM 메모리 분석, 서버별 YAML 설정, 화면 배치를 확장한 포크입니다. 버전은 원본 버전 뒤에 `+vllm.<major>.<minor>.<patch>`를 붙입니다. 현재 버전은 `0.9.0+vllm.0.2.0`입니다.
 
 [플랫폼별 기능과 명령](docs/UPSTREAM_README.md) · [측정 방식과 한계](docs/DEEP-DIVE.md) · [MIT License](LICENSE) © 2026 Scott Hanselman
