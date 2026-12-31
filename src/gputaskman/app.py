@@ -29,6 +29,7 @@ from .collector import BACKEND, Collector, ProcRow, Snapshot, enumerate_adapters
 from .host import HostSample, HostSampler
 from .grace import NumaCache
 from .llm import (
+    VLLM_NO_KV_POOL,
     LOG_HISTORY_LABEL,
     LlmView,
     VllmMemoryBreakdown,
@@ -518,6 +519,8 @@ def render_vllm_breakdown(
     else:
         kv_used_line.append(f"{'N/A':>10}", style="grey62")
         reason = "a stage's KV allocation or usage is unknown" if bd.stages else "metrics unavailable"
+        if bd.kv_pool_absent:
+            reason = VLLM_NO_KV_POOL
         kv_used_line.append(f"  [{reason}]", style="grey62")
     lines.append(kv_used_line)
 
@@ -529,7 +532,8 @@ def render_vllm_breakdown(
         kv_unused_line.append("  [derived]", style="grey62")
     else:
         kv_unused_line.append(f"{'N/A':>10}", style="grey62")
-        kv_unused_line.append("  [init log / metrics unavailable]", style="grey62")
+        reason = VLLM_NO_KV_POOL if bd.kv_pool_absent else "init log / metrics unavailable"
+        kv_unused_line.append(f"  [{reason}]", style="grey62")
     lines.append(kv_unused_line)
 
     kv_src = bd.data_sources.get("kv_allocated_bytes", "")
@@ -548,7 +552,8 @@ def render_vllm_breakdown(
         kv_line.append(vllm_partial_text(bd.kv_stages_reported, bd.stages_total), style="yellow")
     else:
         kv_line.append(f"{'N/A':>10}", style="grey62")
-        kv_line.append("  [init log / engine config unavailable]", style="grey62")
+        reason = VLLM_NO_KV_POOL if bd.kv_pool_absent else "init log / engine config unavailable"
+        kv_line.append(f"  [{reason}]", style="grey62")
     lines.append(kv_line)
 
     oth_line = Text()

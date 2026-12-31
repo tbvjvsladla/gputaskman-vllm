@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import builtins
 import dataclasses
+import datetime
 import io
 import itertools
 import subprocess
@@ -35,6 +36,12 @@ _names = itertools.count()
 
 def gib(value):
     return round(value * GiB)
+
+
+def started_ago(seconds):
+    """A docker StartedAt value that many seconds in the past."""
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)
+    return when.strftime("%Y-%m-%dT%H:%M:%S.%f123Z")
 
 
 def line(stage, clock, source, message, replica=0):
@@ -189,11 +196,13 @@ class DockerLog:
     def __init__(self, text="", old_run=""):
         self.text, self.old_run = text, old_run  # old_run: printed before this start, so --since leaves it out
         self.reads, self.clock, self.fails = 0, 1000.0, False
+        self.container_id, self.started, self.since = TTS_ID, started_ago(60), None
 
     def run(self, command, *args, **kwargs):
         if command[1] != "logs":
-            return subprocess.CompletedProcess(command, 0, f"{TTS_ID} 1970-01-01T00:00:01Z\n", "")
+            return subprocess.CompletedProcess(command, 0, f"{self.container_id} {self.started}\n", "")
         self.reads += 1
+        self.since = command[command.index("--since") + 1] if "--since" in command else None
         text = self.text if "--since" in command else self.old_run + self.text
         return subprocess.CompletedProcess(command, int(self.fails), text.encode(), b"")
 
@@ -295,6 +304,35 @@ class C1StageLogTests(unittest.TestCase):
             first = log.read()
             self.assertIs(log.read(), first)
         self.assertEqual(log.reads, 1)
+
+    def test_an_hour_after_the_start_what_was_read_is_kept(self):
+        for output in (banner(0) + loaded(0, 4.13), ""):
+            with self.subTest(output=output[:20]):
+                llm._vllm_docker_log_cache.clear()
+                log = DockerLog(output)
+                log.started = started_ago(7200)
+                first = log.read()
+                self.assertIs(log.read(), first)
+                self.assertEqual(log.reads, 1)
+
+    def test_unreadable_start_time_keeps_reading(self):
+        log = DockerLog(banner(0) + loaded(0, 4.13))
+        log.started = "2026-12-31 00:00:00.5 +0000 UTC"
+        log.read()
+        log.read()
+        self.assertEqual(log.reads, 2)
+
+    def test_a_new_start_after_a_finished_one_is_read(self):
+        for change in ({"started": started_ago(5)}, {"container_id": ASR_ID}):
+            with self.subTest(change=list(change)):
+                llm._vllm_docker_log_cache.clear()
+                log = DockerLog(TTS_LOG)
+                log.read()
+                self.assertEqual(log.since, log.started)
+                vars(log).update(change)
+                log.text = "(APIServer pid=1) INFO boot\n"
+                self.assertIsNone(log.read())
+                self.assertEqual(log.since, log.started)
 
     def test_later_single_engine_run_replaces_the_stage_run(self):
         profile = parse(TTS_LOG + PLAIN_RUN)
@@ -404,6 +442,60 @@ class C4ContainerVramTests(unittest.TestCase):
         _, data = sample(servers, self.PROCS, self.CGROUPS)
         self.assert_unknown(data)
         self.assert_unknown(data, "again")
+
+
+class C5UnallocatedKvTests(unittest.IsolatedAsyncioTestCase):
+    """A model without a KV cache: vLLM reports one (null) block and echoes the configured bytes."""
+
+    REASON = "the engine created no KV pool"
+
+    def snapshot(self, blocks, configured):
+        label = f'{{engine="0",model_name="{MODEL}"}}'
+        text = (f'vllm:cache_config_info{{block_size="16",engine="0",kv_cache_memory_bytes="{configured}",'
+                f'kv_cache_size_tokens="None",num_gpu_blocks="{blocks}"}} 1.0\n'
+                f"vllm:num_requests_running{label} 0.0\nvllm:num_requests_waiting{label} 0.0\n"
+                f"vllm:kv_cache_usage_perc{label} 0.0\n")
+        log = "(EngineCore pid=1) INFO 12-31 02:49:28 [m.py:1] Model loading took 15.94 GiB memory\n"
+        return sample([Server("tts", TTS_ID, log=log, metrics_text=text)], ((100, 17715),), {100: TTS_ID})[0]
+
+    def assert_no_pool(self, snap):
+        bd = memory(to_dict(snap))
+        for key in ("kv_allocated_bytes", "kv_pool_occupied_bytes", "kv_pool_available_bytes"):
+            self.assertIsNone(bd[key], key)
+        return bd
+
+    def test_configured_bytes_are_not_an_allocation_without_a_pool(self):
+        snap = self.snapshot(1, 4 * GiB)
+        bd = self.assert_no_pool(snap)
+        self.assertTrue(any("4.00 GB" in note and self.REASON in note for note in bd["notes"]), bd["notes"])
+        text = to_text(snap)
+        for label in ("KV Cache Allocated", "KV Pool Occupied", "KV Pool Available"):
+            self.assertIn(f"{label}: N/A  [{self.REASON}]", text)
+        self.assertIn("is not counted", text)
+
+    def test_a_model_configured_with_no_bytes_stays_unknown(self):
+        snap = self.snapshot(1, 0)
+        bd = self.assert_no_pool(snap)
+        self.assertFalse(any("is not counted" in note for note in bd["notes"]), bd["notes"])
+        self.assertIn(f"KV Cache Allocated: N/A  [{self.REASON}]", to_text(snap))
+
+    def test_an_engine_with_a_pool_keeps_the_configured_bytes(self):
+        bd = memory(to_dict(self.snapshot(409, 4 * GiB)))
+        self.assertEqual((bd["kv_allocated_bytes"], bd["kv_pool_occupied_bytes"]), (4 * GiB, 0))
+
+    async def test_inspector_gives_the_reason(self):
+        snap = self.snapshot(1, 4 * GiB)
+        with patch.object(GpuTaskManager, "poll"), patch("gputaskman.app.BACKEND", "nvml"):
+            app = GpuTaskManager()
+            app.selected_key = "c1"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snap)
+                await pilot.pause()
+                text = "\n".join(getattr(line, "plain", "") for line in
+                                 app.query_one("#inspector", Static).content.renderables)
+        for label in ("KV Cache Allocated", "KV Cache Used", "KV Cache Unused"):
+            self.assertRegex(text, rf"{label} +N/A  \[{self.REASON}\]")
+        self.assertIn("is not counted", text)
 
 
 class StageDisplayTests(unittest.IsolatedAsyncioTestCase):

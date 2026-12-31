@@ -295,6 +295,7 @@ _vllm_log_cache: dict[tuple[str, float], tuple[tuple[int, int, int], VllmInitPro
 _vllm_docker_log_cache: dict[tuple[str, float], tuple[str | None, float, VllmInitProfile | None, bool]] = {}
 _VLLM_DOCKER_CHECK_TTL = 5.0
 _VLLM_DOCKER_FAIL_TTL = 10.0
+_VLLM_DOCKER_STARTUP_WINDOW = 3600.0  # after this long, a start without the server start line is not waited for
 _docker_id_cache: dict[str, tuple[float, str | None]] = {}
 _DOCKER_ID = re.compile(r"[0-9a-f]{64}")
 
@@ -764,7 +765,8 @@ def parse_vllm_docker_logs(
     """Parse vLLM startup memory metrics from `docker logs <container>`.
 
     The logs of the current container start are read again after each TTL until the API server has
-    started, because a read made during startup can hold only some of the stages.
+    started, because a read made during startup can hold only some of the stages. A container that
+    started more than `_VLLM_DOCKER_STARTUP_WINDOW` ago is not waited for.
     """
     name = (container or "").strip()
     if not name or any(ch.isspace() for ch in name):
@@ -807,6 +809,7 @@ def parse_vllm_docker_logs(
             return previous
 
     _, started_epoch = _parse_vllm_timestamp(started_raw)
+    startup_over = started_epoch is not None and time.time() - started_epoch > _VLLM_DOCKER_STARTUP_WINDOW
     # docker logs keeps the output of earlier starts; --since leaves it out.
     since = ["--since", started_raw] if started_raw else []
     try:
@@ -822,7 +825,7 @@ def parse_vllm_docker_logs(
         return previous
 
     if logs_proc.returncode != 0 or not logs_proc.stdout:
-        _vllm_docker_log_cache[cache_key] = (sig, now, previous, False)
+        _vllm_docker_log_cache[cache_key] = (sig, now, previous, startup_over)
         return previous
 
     raw_bytes = logs_proc.stdout
@@ -835,8 +838,8 @@ def parse_vllm_docker_logs(
     )
     if result is None:
         result = previous
-    # Output past the scan limit is not read again, so a log without the server start line stays cheap.
-    finished = _vllm_startup_finished(lines) or len(raw_bytes) > _VLLM_LOG_MAX_SCAN
+    # Without the server start line, reading stops once the output passes the scan limit or the start is old.
+    finished = startup_over or len(raw_bytes) > _VLLM_LOG_MAX_SCAN or _vllm_startup_finished(lines)
     if len(_vllm_docker_log_cache) > 64:
         _vllm_docker_log_cache.clear()
     _vllm_docker_log_cache[cache_key] = (sig, now, result, finished)
@@ -2214,6 +2217,18 @@ class VllmMemoryBreakdown:
     # PIDs whose measured VRAM was summed for a configured server, each confirmed by its cgroup.
     container_pids: list[int] = field(default_factory=list)
 
+    @property
+    def kv_pool_absent(self) -> bool:
+        return _vllm_no_kv_pool(self.kv_num_gpu_blocks, self.stages)
+
+
+VLLM_NO_KV_POOL = "the engine created no KV pool"
+
+
+def _vllm_no_kv_pool(num_gpu_blocks: int | None, stages: list) -> bool:
+    """Without a KV cache vLLM still reports one block, the null block its pool always holds."""
+    return not stages and num_gpu_blocks is not None and num_gpu_blocks <= 1
+
 
 def _build_vllm_stages(init_profile: VllmInitProfile | None, server: ServerInfo | None,
                        stale: bool) -> list[VllmStageMemory]:
@@ -2451,9 +2466,25 @@ def _build_vllm_breakdown(
     else:
         _record("weights_bytes", "unavailable", None, "unavailable")
 
+    kv_blocks = (
+        cache_cfg.get("num_gpu_blocks")
+        if cache_cfg and cache_cfg.get("num_gpu_blocks") is not None
+        else (init_profile.num_gpu_blocks if init_profile else None)
+    )
+    no_kv_pool = _vllm_no_kv_pool(kv_blocks, stages)
+
     kv_alloc: int | None = None
     kv_alloc_from_init = False
-    if init_profile is not None and init_profile.kv_allocated_bytes is not None:
+    if no_kv_pool:
+        # The configured or logged size is what the engine was given, not an allocation.
+        budget = init_profile.kv_allocated_bytes if init_profile else None
+        if budget is None and cache_cfg:
+            budget = cache_cfg.get("kv_cache_memory_bytes")
+        if budget is not None:
+            notes.append(f"KV cache size from the engine settings or startup log ({gb(budget)}) is not counted: "
+                         f"{VLLM_NO_KV_POOL} (num_gpu_blocks={kv_blocks}).")
+        _record("kv_allocated_bytes", "unavailable", None, "unavailable")
+    elif init_profile is not None and init_profile.kv_allocated_bytes is not None:
         kv_alloc = init_profile.kv_allocated_bytes
         kv_alloc_from_init = True
         _record("kv_allocated_bytes", f"init_log:{init_profile.path}", init_ts, "init_profile")
@@ -2488,7 +2519,7 @@ def _build_vllm_breakdown(
         ratio_confidence = "derived"
         occupied_source = "derived:sum(stage kv_allocated*kv_cache_usage_perc)"
     else:
-        kv_ratio = vllm_server.kv_cache_usage if vllm_server else None
+        kv_ratio = vllm_server.kv_cache_usage if vllm_server and not no_kv_pool else None
         if kv_alloc is not None and kv_ratio is not None and not kv_alloc_stale:
             kv_occ = max(0, min(kv_alloc, round(kv_alloc * kv_ratio)))
         ratio_source, ratio_confidence = "vllm:/metrics:kv_cache_usage_perc", "measured"
@@ -2537,11 +2568,6 @@ def _build_vllm_breakdown(
         init_profile.kv_cache_size_tokens
         if init_profile and init_profile.kv_cache_size_tokens is not None
         else (cache_cfg.get("kv_cache_size_tokens") if cache_cfg else None)
-    )
-    kv_blocks = (
-        cache_cfg.get("num_gpu_blocks")
-        if cache_cfg and cache_cfg.get("num_gpu_blocks") is not None
-        else (init_profile.num_gpu_blocks if init_profile else None)
     )
     match_source = (
         server_source if vllm_server

@@ -7,7 +7,7 @@ import json
 import os
 
 from .collector import ProcRow, Snapshot
-from .llm import (LOG_HISTORY_LABEL, VllmMemoryBreakdown, gb, log_buffer_text, offload_dict, offload_text,
+from .llm import (LOG_HISTORY_LABEL, VLLM_NO_KV_POOL, VllmMemoryBreakdown, gb, log_buffer_text, offload_dict, offload_text,
                   server_gauge_text, vllm_rate_text,
                   vllm_partial_text, vllm_stage_text)
 from .nvml import format_metric
@@ -306,11 +306,14 @@ def _vllm_breakdown_text(bd: VllmMemoryBreakdown, seen_notes: set[str]) -> list[
         lines.append(f"     KV Cache Allocated: {gb(bd.kv_allocated_bytes)}  {kv_tag}"
                      f"{vllm_partial_text(bd.kv_stages_reported, bd.stages_total)}")
     else:
-        lines.append("     KV Cache Allocated: N/A  [init log / engine config unavailable]")
+        reason = VLLM_NO_KV_POOL if bd.kv_pool_absent else "init log / engine config unavailable"
+        lines.append(f"     KV Cache Allocated: N/A  [{reason}]")
 
     if bd.kv_pool_occupied_bytes is not None and bd.kv_pool_usage_ratio is not None:
         lines.append(f"     KV Pool Occupied: {gb(bd.kv_pool_occupied_bytes)} "
                      f"({bd.kv_pool_usage_ratio * 100:.1f}%)  [derived; includes prefix cache]")
+    elif bd.kv_pool_absent:
+        lines.append(f"     KV Pool Occupied: N/A  [{VLLM_NO_KV_POOL}]")
     elif bd.kv_pool_usage_ratio is not None:
         lines.append(f"     KV Pool Occupied: N/A ({bd.kv_pool_usage_ratio * 100:.1f}% of unknown pool)  "
                      "[metrics ratio only]")
@@ -322,7 +325,8 @@ def _vllm_breakdown_text(bd: VllmMemoryBreakdown, seen_notes: set[str]) -> list[
     if bd.kv_pool_available_bytes is not None:
         lines.append(f"     KV Pool Available: {gb(bd.kv_pool_available_bytes)}  [derived]")
     else:
-        lines.append("     KV Pool Available: N/A")
+        reason = f"  [{VLLM_NO_KV_POOL}]" if bd.kv_pool_absent else ""
+        lines.append(f"     KV Pool Available: N/A{reason}")
 
     if bd.kv_active_request_bytes is not None:
         lines.append(f"     Active Requests KV: {gb(bd.kv_active_request_bytes)}")
