@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" width="960" height="174" viewBox="0 0 960 174" data-kami-code-block="1" data-kami-code-spec="{&quot;annotations&quot;:[{&quot;line&quot;:1,&quot;text&quot;:&quot;자동 탐색&quot;},{&quot;line&quot;:2,&quot;text&quot;:&quot;컨테이너와 포트 확인&quot;},{&quot;line&quot;:3,&quot;text&quot;:&quot;저장한 YAML로 실행&quot;}],&quot;code&quot;:&quot;gputaskman-vllm\ndocker ps --format \&quot;{{.Names}}  {{.Ports}}\&quot;\ngputaskman-vllm --config usr_config/4090-single.yaml&quot;,&quot;highlight_lines&quot;:[3],&quot;language&quot;:&quot;bash&quot;,&quot;line_numbers&quot;:false,&quot;mode&quot;:&quot;terminal&quot;,&quot;prompt&quot;:&quot;$&quot;,&quot;shell&quot;:&quot;ubuntu-bash&quot;,&quot;size&quot;:&quot;normal&quot;,&quot;theme&quot;:&quot;dark&quot;,&quot;title&quot;:&quot;gputaskman-vllm   /   Docker&quot;}">
+<title id="title">gputaskman-vllm   /   Docker</title>
+<desc id="desc">VS Code Dark+ 테마의 gputaskman-vllm   /   Docker (3행)</desc>
+<rect x="0.5" y="0.5" width="959" height="173" rx="12" ry="12" fill="#1e1e1e" stroke="#333333" stroke-width="1"/>
+<path d="M 12 1 H 948 Q 959 1 959 12 V 46 H 1 V 12 Q 1 1 12 1 Z" fill="#2d2d2d"/>
+<line x1="1" y1="46" x2="959" y2="46" stroke="#333333" stroke-width="1"/>
+<circle cx="30" cy="23" r="6" fill="#ff5f56"/>
+<circle cx="50" cy="23" r="6" fill="#ffbd2e"/>
+<circle cx="70" cy="23" r="6" fill="#27c93f"/>
+<text x="92" y="29.3" font-family="Pretendard, sans-serif" font-size="18" font-weight="600" fill="#d4d4d4">gputaskman-vllm   /   Docker</text>
+<rect x="790.14" y="9" width="145.86" height="28" rx="6" ry="6" fill="#3c3c3c"/>
+<text x="863.07" y="29.3" font-family="Pretendard, sans-serif" font-size="18" font-weight="600" text-anchor="middle" fill="#d4d4d4">Ubuntu · bash</text>
+<rect x="1" y="124" width="958" height="30" fill="#24272a"/>
+<rect x="1" y="124" width="4" height="30" fill="#569cd6"/>
+<g font-family="D2Coding, monospace" font-size="20">
+<text x="24" y="85.8" fill="#d4d4d4" xml:space="preserve">$ <tspan fill="#dcdcaa">gputaskman-vllm</tspan></text>
+<text x="704.42" y="85.8" fill="#c8c8c8" xml:space="preserve"><tspan fill="#8f8f8f">→ </tspan>자동 탐색</text>
+<text x="24" y="115.8" fill="#d4d4d4" xml:space="preserve">$ <tspan fill="#dcdcaa">docker</tspan> ps <tspan fill="#9cdcfe">--format</tspan> <tspan fill="#ce9178">&quot;{{.Names}}  {{.Ports}}&quot;</tspan></text>
+<text x="704.42" y="115.8" fill="#c8c8c8" xml:space="preserve"><tspan fill="#8f8f8f">→ </tspan>컨테이너와 포트 확인</text>
+<text x="24" y="145.8" fill="#d4d4d4" xml:space="preserve">$ <tspan fill="#dcdcaa">gputaskman-vllm</tspan> <tspan fill="#9cdcfe">--config</tspan> usr_config/4090-single.yaml</text>
+<text x="704.42" y="145.8" fill="#c8c8c8" xml:space="preserve"><tspan fill="#8f8f8f">→ </tspan>저장한 YAML로 실행</text>
+</g>
+<rect x="0.5" y="0.5" width="959" height="173" rx="12" ry="12" fill="none" stroke="#333333" stroke-width="1"/>
+</svg>

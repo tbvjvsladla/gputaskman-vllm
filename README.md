@@ -1,200 +1,227 @@
 # gputaskman-vllm
 
-**An `htop` for what's inside your GPU — extended for vLLM GPU Memory Breakdown, optional `config.yaml` endpoint/log knobs, and 3-pane TUI layout cycling.**
+**vLLM이 GPU 메모리를 얼마나 차지하고, 그중 얼마를 KV 캐시로 쓰는지 터미널에서 확인합니다.** 여러 서버가 실행 중이라면 YAML에 필요한 서버만 적어 두세요. 방향키로 모델별 내역을 볼 수 있습니다.
 
-> **Upstream Credit & Versioning Policy**: This repository is a vLLM-focused fork of [**shanselman/gputaskman**](https://github.com/shanselman/gputaskman) (`v0.9.0`, MIT License, Copyright Scott Hanselman).
-> To respect upstream versioning without bumping upstream patch numbers, releases use PEP 440 local SemVer tags on top of the upstream base: **`0.9.0+vllm.<major>.<minor>.<patch>`** (currently `0.9.0+vllm.0.1.0`).
-> Full upstream platform documentation (Windows WDDM/TCC, Linux DRM/Ascend/ARM Mali, WSL2, macOS Metal/Intel Mac, `diff`/`compare`/`record`/`summary`/`replay`) is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
+![DGX Spark의 Qwen4-35B-A3B에서 대기 중과 요청 처리 중의 메모리 구성 비교. KV 캐시 16 GB 중 사용량이 0 MB에서 2.64 GB로 늘었습니다.](assets/kv-cache.svg)
 
----
+위 그림은 DGX Spark에서 같은 서버를 두 번 관측한 결과입니다. 요청을 처리하는 동안에도 모델 가중치는 67.54 GB, KV 캐시 할당량은 16 GB로 같았습니다. 이미 확보한 캐시에서 **사용 중인 공간**(초록색)이 2.64 GB로 늘고 남은 공간(황갈색)은 13.36 GB로 줄었습니다.
 
-## 한국어 빠른 시작 (Korean Quick Start)
+[설치](#설치) · [Docker 서버 한 대](#docker-서버-한-대) · [여러 서버](#여러-서버) · [메모리 읽기](#메모리-읽기) · [문제 해결](#문제-해결)
 
-`gputaskman-vllm`은 `gputaskman` v0.9.0(f098950)을 기반으로, **Native(venv) 및 Docker/원격 vLLM 추론 서버**의 GPU 메모리 구성을 실시간으로 시각화하기 위해 확장된 배포판입니다.
+## 설치
 
-### 1) `uv`로 설치 (어느 폴더에서나 바로 실행)
+Python 3.11 이상과 [uv](https://docs.astral.sh/uv/)가 필요합니다. 아래 명령은 Linux와 WSL의 Bash 기준입니다. GPU를 확인할 수 있는 호스트에서 실행하세요.
 
 ```bash
-# GitHub에서 uv tool로 전역 격리 설치 (권장)
 uv tool install git+https://github.com/tbvjvsladla/gputaskman-vllm.git
-
-# 또는 로컬 클론 후 설치
-git clone https://github.com/tbvjvsladla/gputaskman-vllm.git
-cd gputaskman-vllm
-uv tool install .
+gputaskman-vllm --version
+gputaskman-vllm
 ```
 
-설치 후 `gputaskman`, `gtm`, `gputaskman-vllm` 세 명령을 어느 디렉터리에서나 사용할 수 있습니다.
+이 패키지는 `gputaskman-vllm`, `gputaskman`, `gtm` 세 명령을 제공합니다. 원본 `gputaskman`을 이미 설치했더라도 아래처럼 프로젝트 가상환경에서 실행하면 기존 명령을 그대로 쓸 수 있습니다.
 
-```bash
-gputaskman --version
-# gputaskman 0.9.0+vllm.0.1.0
-```
-
-### 2) 실행 방법 — 무설정 자동 감지 vs 임의 폴더 `--config <yaml>`
-
-- **서버 범위** — 기본 실행은 환경변수나 현재 폴더·홈의 YAML을 자동으로 읽지 않습니다. `--config`를 사용하면 YAML에 지정한 vLLM 서버만 상세 관측합니다. 다른 서버도 일반 프로세스로 표시하며 측정한 메모리는 장치 합계에 남습니다.
-- **설정 관리** — 저장소에서는 [usr_config/example.yaml](usr_config/example.yaml)을 `usr_config/local.yaml`로 복사하고 수정한 뒤 `gputaskman --config usr_config/local.yaml`로 실행하세요. 예제 외에는 해당 폴더에서 Git이 무시합니다. 다른 경로에서는 그 위치의 Git 설정이 적용됩니다.
-- **무설정 자동 감지 (Native venv vLLM)** — 로컬 `VLLM::EngineCore` → 부모 `vllm serve` 포트 및 `/proc/<pid>/fd/{1,2}` 로그를 자동 감지합니다:
-  ```bash
-  gputaskman
-  ```
-- **임의 폴더에서 작성한 `config.yaml` 지정 (Native · Docker · Sidecar · 원격 vLLM)**:
-  ```bash
-  cat <<'EOF' > /tmp/my_vllm.yaml
-  vllm:
-    endpoints:
-      - name: local-vllm
-        url: http://127.0.0.1:8000
-        log_path: /tmp/vllm_e2e.log
-  EOF
-
-  # 어떤 디렉터리에서 실행해도 동작합니다 (YAML 내부 상대 log_path는 YAML 파일 위치 기준 해석)
-  gputaskman --config /tmp/my_vllm.yaml
-  gputaskman --config /tmp/my_vllm.yaml --once
-  gputaskman --config /tmp/my_vllm.yaml --json
-  ```
-  - Docker 컨테이너나 원격 서버처럼 로컬 `/proc`에 `VLLM::EngineCore` PID가 보이지 않는 환경에서도, `config.yaml`에 적은 엔드포인트가 전용 행(`C:1`)으로 자동 생성되어 동일한 **vLLM Memory Breakdown**을 보여줍니다.
-
-### 3) 주요 TUI 단축키
-
-| 키 | 기능 |
-|---|---|
-| **`l`** *(신규)* | **3-패널 수직 배치 4조합 순환**: `(1,2,3) GPU→PID→vLLM` → `(1,3,2) GPU→vLLM→PID` → `(3,1,2) vLLM→GPU→PID` → `(3,2,1) vLLM→PID→GPU` |
-| **`↑` / `↓`** | 프로세스 / 설정 엔드포인트 선택 |
-| **`m`** | Slim / Full 모니터링 모드 전환 |
-| **`c`** | 시계열 스파크라인 차트 모드 순환 |
-| **`s`** | 프로세스 테이블 정렬 기준 순환 (`VRAM`, `GPU%`, `Shared`, `RAM`, `CPU%` 등) |
-| **`a`** | Top / All 프로세스 필터 토글 |
-| **`p`** | 화면 갱신 일시정지 / 재개 |
-| **`?`** / **`q`** | 도움말 모달 / 종료 |
-
----
-
-## What's New in `gputaskman-vllm` (`0.9.0+vllm.0.1.0`)
-
-### 1. Non-Invasive Strategy B vLLM Memory Breakdown (TUI + Additive `--json`/`--once`)
-
-Combines read-only vLLM HTTP endpoints (`/v1/models`, `/metrics` including `vllm:cache_config_info`), bounded/mtime-cached vLLM startup logs (V0/V1 `INFO`, `DEBUG`, and JSON log lines), and NVML GPU telemetry without modifying vLLM source code:
-
-```text
-vLLM Memory Breakdown  local-vllm (http://127.0.0.1:8000)  [config]
-Process VRAM           N/A  [unattributed]
-Device VRAM            5.57 GB / 8.00 GB  [NVML device-wide]
-VRAM ██████████████████████████████████████░░░░░░░░░░░░░░░░░░ 5.16 GB profile / 8.00 GB GPU  (device 5.57 GB)
-     ■ Model Weights 952 MB  ■ Activation Peak Budget 72 MB  ■ KV Cache Unused 4.12 GB  ■ CUDA Graph 41 MB
-  ■ Model Weights              952 MB  [Init profile]
-  ■ Activation Peak             72 MB  [Init peak, NOT current]
-  ■ KV Cache Used                0 MB  (0.0%)  [derived; includes prefix cache]
-  ■ KV Cache Unused           4.12 GB  [derived]
-    KV Cache Allocated        4.12 GB  [Init profile]
-  ■ Other/Unattributed            N/A  [requires reconciliation]
-    CUDA Graph                  41 MB  [Init profile]
-    Activation Current            N/A  [requires instrumentation]
-  Active Requests KV            N/A  [requires instrumentation]
-  Running / Waiting           0 / 0
-  KV config: blocks 5,120 · block_size 64 · capacity 327,680 tokens · dtype auto · prefix_cache on
-Sources: NVML + Init Profile + Metrics
-```
-
-#### Strict Provenance Rules (Inherited from `AGENTS.md`)
-- **Unknown is never `0`**: Unmeasurable values (`Activation Current`, `Active Requests KV`) remain `N/A` in TUI/text and `null` in JSON (`confidence: "unavailable"`).
-- **No double-counting**: `KV Cache Used + KV Cache Unused == KV Cache Allocated`. `Activation Peak` is explicitly labeled `[Init peak, NOT current]` and never misrepresented as live current activation.
-- **Per-field metadata**: Every monitored `--json` vLLM process carries an additive `llm.vllm_memory` object with `data_sources`, `measurement_timestamps`, `measurement_confidence` (`measured` | `init_profile` | `derived` | `unavailable`), and `stale` flags.
-- **vLLM V1 real-world fixes**:
-  - Matches HuggingFace Hub cache snapshot `model_name` labels in `/metrics` against `--served-model-name` aliases from `/v1/models`.
-  - Handles `VLLM::EngineCore` internal ephemeral ZMQ/RPC ports (`>= 32768`) without blocking parent `vllm serve` auto-detection.
-  - O(1) `/proc/<pid>/fd/{1,2}` auto-discovery of redirected stdout/stderr vLLM logs on Linux (never calls slow `psutil.open_files()`).
-  - Handles naive UTC container timestamps via UTC `file_mtime` fallback so Docker logs on non-UTC hosts are not falsely marked stale.
-  - Bounded reverse-chunk log scanning (up to 32 MiB) + 2 MiB head fallback + append-only incremental cache so long-running or restarted vLLM servers whose logs grow past 512 KiB never lose their startup memory profile.
-  - **Docker container log integration (`docker_container`)**: Reads startup memory profiles directly via `docker logs <container>` (cached per container ID + `StartedAt`) when host `/proc/<pid>/fd/{1,2}` or `/var/lib/docker/...-json.log` are `Permission denied`.
-  - **vLLM 0.34+ INFO `peak activation` parsing**: Extracts `Activation Peak` and `CUDAGraph memory` directly from standard `gpu_worker.py` INFO summary lines without requiring `VLLM_LOGGING_LEVEL=DEBUG`.
-  - **NVIDIA GB10 Unified Memory display**: When NVML device memory total is unsupported (`mem_total: null`) while per-process NVML VRAM and OS unified RAM are measured, renders a clearly labeled `Unified` bar (`[NVML proc / OS RAM]`) and Charts ratio without fabricating NVML JSON `vram_total` fields.
-
-### 2. Optional `config.yaml` Knob (Works From Any Directory & Docker/Remote Topologies)
-
-Start with [usr_config/example.yaml](usr_config/example.yaml). Copy it to `usr_config/local.yaml` before editing. Only the example is tracked there. The original [template](gputaskman.yaml.example) is also available.
-
-- Without `--config`, the CLI discovers local servers. It ignores `GPUTASKMAN_CONFIG`, the working directory and home settings.
-- `--config PATH` limits vLLM details to the specified endpoints, even if a legacy file says `auto_detect: true`. This also applies to `--once`, `--json` and `record --config PATH`. Other GPU processes keep their measured memory.
-- Set a unique URL and `log_path` or `docker_container` per server. Shared `log_paths` are used only for a single endpoint. A unique local port or explicit `match_pid` links the server to a process. A model name alone cannot establish ownership. Use `match_model` to filter the advertised models.
-- The separate upstream `--vllm-endpoint HOST_PID=http://127.0.0.1:PORT` option reports a user-supplied association. It cannot be combined with `--config`.
-- See the [upstream guide](docs/DEEP-DIVE.md) for sensor diagnostics, multi-GPU displays, triggered capture, VRAM growth analysis and offline replay. Upstream installation and release instructions refer to the original distribution.
-
-**Path & Topology stability**:
-- Relative `log_path` / `log_paths` entries inside a YAML file are resolved relative to **that YAML file's directory**, so `gputaskman --config /any/folder/vllm.yaml` works regardless of your current working directory.
-- **Docker / Sidecar / Remote vLLM**: When no local `/proc` PID matches a configured endpoint, `gputaskman-vllm` synthesizes a dedicated read-only row (`C:1`, `origin: "config"`, `vram_attributed: false`, never added to `Snapshot.attributed`) so you still get the full vLLM Memory Breakdown and live metrics.
-- **Secrets safety**: Prefer `api_key_env: MY_VLLM_KEY` over inline `api_key`. API keys are never logged, serialized to JSON, or sent to `/metrics`.
-
-### 3. 3-Pane Vertical Layout Cycling (`l`)
-
-Press **`l`** in the TUI to cycle the 3 vertical panes (`1: GPU Dashboard`, `2: Process Table`, `3: Inspector / vLLM Breakdown`) through 4 layouts while preserving selection, focus, and footer position:
-
-- `(1, 2, 3)` — GPU → PID → vLLM *(default)*
-- `(1, 3, 2)` — GPU → vLLM → PID
-- `(3, 1, 2)` — vLLM → GPU → PID
-- `(3, 2, 1)` — vLLM → PID → GPU
-
----
-
-## Installation & Development
-
-### Install with `uv` (Recommended)
-
-```bash
-# Install globally in an isolated uv tool environment from GitHub
-uv tool install git+https://github.com/tbvjvsladla/gputaskman-vllm.git
-
-# Upgrade later
-uv tool upgrade gputaskman-vllm
-
-# Or run directly without installing
-uvx --from git+https://github.com/tbvjvsladla/gputaskman-vllm.git gputaskman --once
-```
-
-### Clone & Run Locally
+<details>
+<summary>저장소를 복제해서 실행하기</summary>
 
 ```bash
 git clone https://github.com/tbvjvsladla/gputaskman-vllm.git
 cd gputaskman-vllm
 uv sync --locked
-uv run --locked gputaskman
+source .venv/bin/activate
+gputaskman-vllm
 ```
 
-### Enable Full vLLM Startup Profiling Logs (Optional, Recommended)
+이후 예제도 같은 터미널에서 실행하세요. 가상환경을 종료할 때는 `deactivate`를 입력합니다.
 
-Default vLLM `INFO` logs provide `Model Weights`, `KV Cache Allocated`, `CUDA Graph`, and `GPU KV cache size`. Setting `VLLM_LOGGING_LEVEL=DEBUG` additionally exposes `Activation Peak` (`torch peak memory increase`):
+</details>
+
+## 자동 탐색과 YAML 설정
+
+![터미널에서 자동 탐색으로 시작한 뒤 Docker 이름과 포트를 확인하고 저장한 YAML로 실행하는 순서](assets/quickstart.svg)
+
+| 실행 방법 | 화면에서 볼 수 있는 정보 |
+| --- | --- |
+| `gputaskman-vllm` | 로컬 GPU와 프로세스를 자동으로 찾습니다. vLLM 프로세스와 API를 연결할 근거가 부족하면 `[signature]`만 표시할 수 있습니다. |
+| `gputaskman-vllm --config 파일.yaml` | 지정한 vLLM 서버의 모델명, 캐시 사용률, 요청 수를 조회합니다. 시작 로그까지 연결하면 가중치와 CUDA Graph 등 로그에 남은 내역도 확인할 수 있습니다. |
+
+기본 실행은 현재 폴더나 홈의 YAML, `GPUTASKMAN_CONFIG`를 읽지 않습니다. `--config`를 주면 기존 YAML에 `auto_detect: true`가 있어도 지정한 vLLM 서버만 상세히 조회합니다. 다른 프로세스의 측정값은 GPU 사용량에 포함됩니다.
+
+## Docker 서버 한 대
+
+### 1. 컨테이너 이름과 외부 포트 확인
 
 ```bash
-VLLM_LOGGING_LEVEL=DEBUG \
-vllm serve Qwen/Qwen2.5-0.5B-Instruct \
-  --host 127.0.0.1 --port 8000 --enable-prefix-caching \
-  2>&1 | tee /tmp/vllm.log
+docker ps --format "{{.Names}}  {{.Ports}}"
 ```
 
-### Verification & Tests
+예를 들어 다음과 같이 표시된다면 호스트에서 접속할 포트는 **8902**, 시작 로그를 읽을 컨테이너는 **muse036-trial**입니다. 컨테이너 안에서 쓰는 포트는 8000입니다.
+
+```text
+muse036-trial  0.0.0.0:8902->8000/tcp
+```
+
+### 2. YAML 작성
+
+![YAML에서 name은 표시 이름, url은 호스트 주소, docker_container는 docker ps에 나온 컨테이너 이름입니다.](assets/docker-config.svg)
+
+아래 명령은 `usr_config/4090-single.yaml`을 만듭니다. 같은 이름의 파일이 있으면 덮어쓰므로 기존 설정을 보관하려면 파일명을 바꾸세요.
 
 ```bash
-# Full hardware-independent unit & regression suite (835+ tests)
-uv run --locked python -B -m unittest discover -s tests -p "test_*.py" -q
+mkdir -p usr_config
+cat > usr_config/4090-single.yaml <<'YAML'
+vllm:
+  endpoints:
+    - name: Muse-Glimmer-1.5-30B
+      url: http://127.0.0.1:8902
+      docker_container: muse036-trial
+      gpu_index: 0
+      timeout_s: 2.0
+YAML
+```
 
-# Offline self-check of the live vLLM E2E harness
+- `name`은 화면에서 구분하기 쉬운 이름을 붙이면 됩니다. `docker_container`는 실제 컨테이너 이름과 일치해야 합니다.
+- `url`에는 서버의 기본 주소를 적습니다. 모니터가 `/v1/models`와 `/metrics`를 각각 조회하므로 끝에 `/v1`을 붙이지 마세요.
+- `gpu_index`는 관측할 GPU 번호입니다. `gputaskman-vllm --list-gpus`로 확인하세요. `timeout_s`는 API 응답을 기다리는 시간(초)입니다.
+
+저장소 안에서는 [usr_config/example.yaml](usr_config/example.yaml)을 복사해 쓰세요. 이 폴더에서는 예제만 Git이 추적합니다. 다른 폴더에 저장해도 상대 경로와 절대 경로 모두 사용할 수 있습니다. 그때는 해당 폴더의 Git 설정을 확인하세요.
+
+### 3. 실행하고 결과 확인
+
+```bash
+gputaskman-vllm --config usr_config/4090-single.yaml
+```
+
+방향키로 모델 이름이 보이는 행을 선택하고 `vLLM Memory Breakdown`을 확인하세요. 아래는 RTX 4090에서 같은 서버의 **컨테이너 이름만 바로잡기 전후**입니다.
+
+| 화면 항목 | 이름이 틀렸을 때 | 이름을 고친 뒤 |
+| --- | ---: | ---: |
+| Model Weights | N/A | 16.63 GB |
+| KV Cache Allocated | 4.30 GB | 4.30 GB |
+| CUDA Graph | N/A | 440 MB |
+| 확인한 항목의 합계(profile) | 4.30 GB | 21.36 GB |
+| 장치 전체 사용량(Device VRAM) | 22.44 GB | 22.44 GB |
+
+API만 연결했을 때도 KV 캐시 할당량은 보였습니다. Docker 로그까지 읽자 가중치와 CUDA Graph에 쓴 메모리도 보였습니다. **21.36 GB는 확인한 항목의 합계**입니다. 이 화면에서는 서버와 GPU 프로세스를 연결하지 못해 `Process VRAM`이 `N/A`로 남았습니다. 장치 전체와의 차이를 이 서버의 사용량으로 간주하지 않습니다.
+
+## 여러 서버
+
+서버마다 `endpoints`에 항목을 하나씩 추가합니다. 다음은 한 호스트에서 채팅, 음성 인식, 음성 합성 서버를 함께 실행하는 예입니다. 포트와 컨테이너 이름은 각 환경에 맞게 바꾸세요.
+
+```yaml
+vllm:
+  endpoints:
+    - name: Chat
+      url: http://127.0.0.1:8080
+      docker_container: chat-server
+    - name: Whisper
+      url: http://127.0.0.1:8082
+      docker_container: whisper-server
+    - name: TTS
+      url: http://127.0.0.1:8083
+      docker_container: tts-server
+```
+
+위 설정을 `usr_config/multi.yaml`로 저장한 뒤 실행합니다.
+
+```bash
+gputaskman-vllm --config usr_config/multi.yaml
+```
+
+Docker가 포트를 전달하면 호스트에서 보이는 PID와 서버가 바로 연결되지 않을 수 있습니다. 이때 설정한 서버는 `C:1`, `C:2`, `C:3`처럼 별도 행에 나타납니다. 같은 서버의 PID 행과 설정 행을 더하면 메모리를 중복 계산할 수 있습니다.
+
+### 파일 로그와 인증이 필요한 서버
+
+직접 실행한 vLLM의 시작 로그를 파일로 저장했다면 `docker_container` 대신 `log_path`를 지정합니다. 상대 경로는 YAML 파일이 있는 폴더를 기준으로 해석합니다. API 키가 필요하면 `api_key_env`에 키를 담은 환경변수 이름을 적으세요. 인증이 필요 없으면 해당 줄을 생략합니다.
+
+```yaml
+vllm:
+  endpoints:
+    - name: local-chat
+      url: http://127.0.0.1:8000
+      log_path: ./logs/chat.log
+      api_key_env: VLLM_API_KEY
+```
+
+원격 서버라면 모니터에서 접속할 수 있는 주소를 사용합니다. `127.0.0.1`과 로그 파일 경로는 모니터를 실행하는 컴퓨터 기준입니다. 원격 API 주소만으로는 그 서버의 GPU 사용량을 직접 측정할 수 없습니다.
+
+## 메모리 읽기
+
+| 화면 항목 | 읽는 법 |
+| --- | --- |
+| Model Weights · 파랑 | 모델을 불러올 때 시작 로그에 기록된 가중치 크기입니다. |
+| Activation Peak · 하늘색 | 초기화 중의 최대 활성화 메모리입니다. 현재 요청의 실시간 사용량과 구분하세요. |
+| KV Cache Used · 초록 | 할당량과 사용률로 계산합니다. 이전 요청에서 남은 프리픽스 캐시도 포함할 수 있습니다. |
+| KV Cache Unused · 황갈색 | 이미 확보한 캐시 중 비어 있는 공간입니다. 다른 프로그램이 쓸 수 있는 여유 VRAM과 다릅니다. |
+| Other / Runtime · 회색 | 프로세스 측정값과 세부 내역을 대조할 수 있을 때 표시하는 나머지입니다. CUDA Graph가 별도로 표시될 수도 있습니다. |
+
+**KV Cache Used + KV Cache Unused = KV Cache Allocated**입니다. 사용률을 모르면 합계만 표시할 수 있습니다. 측정한 0은 `0 MB`, 확인할 수 없는 값은 `N/A`로 구분합니다.
+
+### RAM과 VRAM 구분하기
+
+- **RTX 4090·5090**에서는 `Device VRAM`이 GPU 전용 메모리 사용량이고, `System`의 RAM은 운영체제가 보고한 시스템 메모리입니다. WSL에서는 프로세스별 수치가 제한될 수 있습니다.
+- **DGX Spark(GB10)**에서는 CPU와 GPU가 물리 메모리를 공유합니다. `Unified`와 `System`의 RAM은 집계 범위가 다르므로 둘을 더하지 마세요.
+
+YAML은 서버별 API와 로그를 연결해 **어느 모델이 메모리를 어디에 쓰는지** 파악하는 데 도움이 됩니다. 운영체제의 RAM 측정 정밀도나 드라이버가 제공하는 PID 정보는 그대로입니다.
+
+## 화면 조작과 기록
+
+| 키 | 동작 |
+| --- | --- |
+| `↑` / `↓` | 프로세스 또는 설정한 서버 선택 |
+| `l` | GPU 요약, 프로세스 목록, 상세 화면의 배치를 네 가지 순서로 전환 |
+| `m` / `c` | 간략·상세 화면 전환 / 차트 변경 |
+| `s` / `a` | 정렬 기준 변경 / 전체 프로세스 표시 전환 |
+| `p` / `?` / `q` | 갱신 일시 정지·재개 / 도움말 / 종료 |
+
+현재 상태를 한 번만 출력하려면 `--once`, 자동화에는 `--json`을 사용합니다. JSON의 `llm.vllm_memory`에 항목별 출처와 측정 시점이 담깁니다.
+
+```bash
+gputaskman-vllm --config usr_config/4090-single.yaml --once
+gputaskman-vllm --config usr_config/4090-single.yaml --json
+```
+
+60초 동안 기록해 요약하거나 다시 볼 수도 있습니다. `record`는 기존 파일 끝에 데이터를 추가합니다.
+
+```bash
+mkdir -p captures
+gputaskman-vllm record --config usr_config/4090-single.yaml --duration 60 -o captures/run.jsonl
+gputaskman-vllm summary captures/run.jsonl
+gputaskman-vllm replay captures/run.jsonl
+```
+
+## 문제 해결
+
+| 증상 | 확인할 사항 |
+| --- | --- |
+| KV 캐시는 보이는데 가중치가 `N/A` | `docker ps`의 이름을 YAML과 대조합니다. 아래 명령으로 시작 로그를 읽을 수 있는지 확인하세요. |
+| `[signature]`만 표시됨 | API와 연결할 프로세스를 특정하지 못했습니다. YAML로 서버를 지정하고 모델 이름이 있는 행을 선택하세요. |
+| `Process VRAM`이 `N/A` | PID가 확인되지 않은 상태입니다. 호스트에서 소유 관계를 확인한 경우에만 `match_pid`를 지정하세요. 재시작하면 PID가 바뀔 수 있습니다. |
+| `Activation Peak`가 `N/A` | 시작 로그에 해당 값이 있는지 확인하세요. vLLM 버전에 따라 서버를 시작할 때 `VLLM_LOGGING_LEVEL=DEBUG`가 필요합니다. |
+| 모델명은 보이는데 캐시 사용률이 `N/A` | 해당 서버가 `/metrics`에 캐시 지표를 제공하는지 확인하세요. |
+
+```bash
+docker logs --tail 100 muse036-trial
+curl -fsS http://127.0.0.1:8902/v1/models
+curl -fsS http://127.0.0.1:8902/metrics | grep -E 'kv_cache_usage_perc|cache_config_info'
+```
+
+## 업데이트와 개발
+
+`uv tool install`로 설치했다면 다음 명령으로 업데이트합니다.
+
+```bash
+uv tool upgrade gputaskman-vllm
+```
+
+소스 저장소에서 단위 테스트와 오프라인 자체 검사를 실행할 수 있습니다.
+
+```bash
+uv run --locked python -B -m unittest discover -s tests -q
 uv run --locked python -B tools/live_e2e_vllm.py --self-check
-
-# Live E2E verification against a running vLLM server
-VLLM_E2E_URL=http://127.0.0.1:8000 \
-VLLM_E2E_LOG=/tmp/vllm.log \
-VLLM_E2E_MODEL=Qwen/Qwen2.5-0.5B-Instruct \
-uv run --locked python -B tools/live_e2e_vllm.py --verify
 ```
 
-### Live Hardware Validation
+## 원본 프로젝트와 라이선스
 
-The previous 0.4.6-based fork was validated live on **WSL2 Linux + NVIDIA GeForce RTX 4070 Laptop GPU (8,188 MiB, Driver 616.92, CUDA 13.4)** against **Native vLLM 0.34.0** (`Qwen/Qwen2.5-0.5B-Instruct`, FP16, `max-model-len 2048`, `gpu-memory-utilization 0.65`, `--enable-prefix-caching`, `VLLM_LOGGING_LEVEL=DEBUG`) across Idle, Single Request, Concurrent + Prefix Cache, Zero-Config Auto-detect, Explicit `--config` YAML, Fault/503 Fallback, and `gputaskman diff`.
+[gputaskman](https://github.com/shanselman/gputaskman)의 v0.9.0 기반 커밋 `f098950`에서 vLLM 메모리 분석, 서버별 YAML 설정, 화면 배치를 확장한 포크입니다. 버전은 원본 버전 뒤에 `+vllm.<major>.<minor>.<patch>`를 붙입니다. 현재 버전은 `0.9.0+vllm.0.1.0`입니다.
 
----
-
-## License
-
-MIT License — see [LICENSE](LICENSE).
-Original project: Copyright (c) 2026 Scott Hanselman ([shanselman/gputaskman](https://github.com/shanselman/gputaskman)).
+[플랫폼별 기능과 명령](docs/UPSTREAM_README.md) · [측정 방식과 한계](docs/DEEP-DIVE.md) · [MIT License](LICENSE) © 2026 Scott Hanselman

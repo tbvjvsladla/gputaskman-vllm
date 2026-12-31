@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="324" viewBox="0 0 960 324" role="img" aria-labelledby="title description">
+  <title id="title">Qwen4-35B-A3B의 KV 캐시 사용량 변화</title>
+  <desc id="description">DGX Spark에서 관측한 두 시점. 가중치 67.54 GB와 KV 할당량 16 GB는 그대로이고, 요청 처리 중 KV 캐시 2.64 GB를 사용해 13.36 GB가 남았다.</desc>
+  <rect width="960" height="324" rx="14" fill="#10141c"/>
+  <g font-family="Pretendard, sans-serif" fill="#f5f7fa">
+    <text x="28" y="40" font-weight="700" font-size="24">vLLM Memory Breakdown</text>
+    <text x="932" y="39" text-anchor="end" font-size="18" fill="#7adcf0">DGX Spark  /  Qwen4-35B-A3B</text>
+    <path d="M28 60H932 M28 250H932" stroke="#354150"/>
+    <g font-size="16">
+      <rect x="28" y="80" width="14" height="14" rx="2" fill="#005fff"/>
+      <text x="51" y="94">Model Weights  67.54 GB</text>
+      <rect x="337" y="80" width="14" height="14" rx="2" fill="#00d75f"/>
+      <text x="360" y="94">KV Cache Used</text>
+      <rect x="542" y="80" width="14" height="14" rx="2" fill="#8e6202"/>
+      <text x="565" y="94">KV Cache Unused</text>
+      <rect x="726" y="80" width="14" height="14" rx="2" fill="#949494"/>
+      <text x="749" y="94">CUDA Graph  133 MB</text>
+      <text x="28" y="137">대기 중</text>
+      <text x="28" y="204">요청 처리 중</text>
+    </g>
+    <g font-family="D2Coding, monospace" font-size="18" text-anchor="end">
+      <text x="932" y="137">KV   0 MB / 16.00 GB    (0.0%)</text>
+      <text x="932" y="204">KV   2.64 GB / 16.00 GB   (16.5%)</text>
+    </g>
+    <path fill="#005fff" d="M28 148h729.73v22H28z M28 215h729.73v22H28z"/>
+    <path fill="#00d75f" d="M757.73 215h28.52v22h-28.52z"/>
+    <path fill="#8e6202" d="M757.73 148h172.87v22H757.73z M786.25 215H930.6v22H786.25z"/>
+    <path fill="#949494" d="M930.6 148H932v22h-1.4z M930.6 215H932v22h-1.4z"/>
+    <text x="28" y="293" font-weight="600" font-size="20">KV 캐시 할당량 16.00 GB</text>
+    <text x="932" y="293" text-anchor="end" font-size="20">사용 중 2.64 GB   +   미사용 13.36 GB</text>
+  </g>
+</svg>

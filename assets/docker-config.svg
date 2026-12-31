@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" width="960" height="294" viewBox="0 0 960 294" data-kami-code-block="1" data-kami-code-spec="{&quot;annotations&quot;:[{&quot;line&quot;:3,&quot;text&quot;:&quot;화면에 표시할 이름&quot;},{&quot;line&quot;:4,&quot;text&quot;:&quot;호스트에 공개한 포트&quot;},{&quot;line&quot;:5,&quot;text&quot;:&quot;docker ps의 이름&quot;},{&quot;line&quot;:6,&quot;text&quot;:&quot;관측할 GPU 번호&quot;}],&quot;code&quot;:&quot;vllm:\n  endpoints:\n    - name: Muse-Glimmer-1.5-30B\n      url: http://127.0.0.1:8902\n      docker_container: muse036-trial\n      gpu_index: 0\n      timeout_s: 2.0&quot;,&quot;highlight_lines&quot;:[4,5],&quot;language&quot;:&quot;yaml&quot;,&quot;line_numbers&quot;:true,&quot;mode&quot;:&quot;code&quot;,&quot;size&quot;:&quot;normal&quot;,&quot;theme&quot;:&quot;dark&quot;,&quot;title&quot;:&quot;usr_config/4090-single.yaml&quot;}">
+<title id="title">usr_config/4090-single.yaml</title>
+<desc id="desc">VS Code Dark+ 테마의 usr_config/4090-single.yaml (7행)</desc>
+<rect x="0.5" y="0.5" width="959" height="293" rx="12" ry="12" fill="#1e1e1e" stroke="#333333" stroke-width="1"/>
+<path d="M 12 1 H 948 Q 959 1 959 12 V 46 H 1 V 12 Q 1 1 12 1 Z" fill="#2d2d2d"/>
+<line x1="1" y1="46" x2="959" y2="46" stroke="#333333" stroke-width="1"/>
+<text x="24" y="29.3" font-family="Pretendard, sans-serif" font-size="18" font-weight="600" fill="#d4d4d4">usr_config/4090-single.yaml</text>
+<rect x="860.66" y="9" width="75.34" height="28" rx="6" ry="6" fill="#3c3c3c"/>
+<text x="898.33" y="29.3" font-family="Pretendard, sans-serif" font-size="18" font-weight="600" text-anchor="middle" fill="#d4d4d4">YAML</text>
+<rect x="1" y="154" width="958" height="30" fill="#24272a"/>
+<rect x="1" y="154" width="4" height="30" fill="#569cd6"/>
+<rect x="1" y="184" width="958" height="30" fill="#24272a"/>
+<rect x="1" y="184" width="4" height="30" fill="#569cd6"/>
+<line x1="54.05" y1="46" x2="54.05" y2="293" stroke="#333333" stroke-width="1"/>
+<g font-family="D2Coding, monospace" font-size="20">
+<text x="45.05" y="85.8" text-anchor="end" fill="#8f8f8f">1</text>
+<text x="65.05" y="85.8" fill="#d4d4d4" xml:space="preserve"><tspan fill="#9cdcfe">vllm</tspan>:</text>
+<text x="45.05" y="115.8" text-anchor="end" fill="#8f8f8f">2</text>
+<text x="65.05" y="115.8" fill="#d4d4d4" xml:space="preserve">  <tspan fill="#9cdcfe">endpoints</tspan>:</text>
+<text x="45.05" y="145.8" text-anchor="end" fill="#8f8f8f">3</text>
+<text x="65.05" y="145.8" fill="#d4d4d4" xml:space="preserve">    - <tspan fill="#9cdcfe">name</tspan>: <tspan fill="#b5cea8">Muse-Glimmer-1.5-30B</tspan></text>
+<text x="704.42" y="145.8" fill="#c8c8c8" xml:space="preserve"><tspan fill="#8f8f8f">→ </tspan>화면에 표시할 이름</text>
+<text x="45.05" y="175.8" text-anchor="end" fill="#8f8f8f">4</text>
+<text x="65.05" y="175.8" fill="#d4d4d4" xml:space="preserve">      <tspan fill="#9cdcfe">url</tspan>: <tspan fill="#b5cea8">http://127.0.0.1:8902</tspan></text>
+<text x="704.42" y="175.8" fill="#c8c8c8" xml:space="preserve"><tspan fill="#8f8f8f">→ </tspan>호스트에 공개한 포트</text>
+<text x="45.05" y="205.8" text-anchor="end" fill="#8f8f8f">5</text>
+<text x="65.05" y="205.8" fill="#d4d4d4" xml:space="preserve">      <tspan fill="#9cdcfe">docker_container</tspan>: <tspan fill="#b5cea8">muse036-trial</tspan></text>
+<text x="704.42" y="205.8" fill="#c8c8c8" xml:space="preserve"><tspan fill="#8f8f8f">→ </tspan>docker ps의 이름</text>
+<text x="45.05" y="235.8" text-anchor="end" fill="#8f8f8f">6</text>
+<text x="65.05" y="235.8" fill="#d4d4d4" xml:space="preserve">      <tspan fill="#9cdcfe">gpu_index</tspan>: <tspan fill="#b5cea8">0</tspan></text>
+<text x="704.42" y="235.8" fill="#c8c8c8" xml:space="preserve"><tspan fill="#8f8f8f">→ </tspan>관측할 GPU 번호</text>
+<text x="45.05" y="265.8" text-anchor="end" fill="#8f8f8f">7</text>
+<text x="65.05" y="265.8" fill="#d4d4d4" xml:space="preserve">      <tspan fill="#9cdcfe">timeout_s</tspan>: <tspan fill="#b5cea8">2.0</tspan></text>
+</g>
+<rect x="0.5" y="0.5" width="959" height="293" rx="12" ry="12" fill="none" stroke="#333333" stroke-width="1"/>
+</svg>
